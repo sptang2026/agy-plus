@@ -4,7 +4,7 @@
  * 由 tools/build.mjs 内联至浏览器主 Overlay 中运行
  */
 
-export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled, onAnchorChange, onMaintenanceTick }) {
+export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled, onAnchorChange, onThemeChange, onMaintenanceTick }) {
   const HOST_ATTR = 'data-ag-hud-host';
   const OVERLAY_ATTR = 'data-ag-hud-overlay';
   const NON_MAIN_COMPOSER_SELECTOR =
@@ -179,7 +179,15 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     if (mins < 5) {
       return isZh ? `距上轮 ${mins}m · 缓存保温中` : `${mins}m idle · Cache warm`;
     }
-    return isZh ? `距上轮 ${mins}m · 缓存可能已过期` : `${mins}m idle · Cache may expire`;
+    if (mins < 60) {
+      return isZh ? `距上轮 ${mins}m · 缓存可能过期` : `${mins}m idle · Cache may expire`;
+    }
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) {
+      return isZh ? `距上轮 ${hours}h · 缓存可能过期` : `${hours}h idle · Cache may expire`;
+    }
+    const days = Math.floor(hours / 24);
+    return isZh ? `距上轮 ${days} 天 · 缓存已过期` : `${days}d idle · Cache expired`;
   }
 
   function ctxToneOf(pct) {
@@ -371,13 +379,13 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         pointer-events: auto;
       }
       .popover {
-        width: 376px;
+        width: 444px;
         max-width: calc(100vw - 20px);
-        padding: 13px 14px;
+        padding: 13px 15px;
       }
       .pop-grid {
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: 1.12fr 1fr;
         gap: 14px;
         align-items: start;
       }
@@ -392,17 +400,20 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 6px;
+        gap: 8px;
         margin-bottom: 6px;
       }
       .sec-title {
         font-weight: 600;
         font-size: 12px;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .sec-val {
         font-weight: 600;
         font-size: 11.5px;
         font-variant-numeric: tabular-nums;
+        white-space: nowrap;
       }
       .sec-sub {
         font-size: 11px;
@@ -431,20 +442,23 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 5px 7px;
+        gap: 8px;
+        padding: 5px 8px;
         border-radius: 8px;
         background: var(--chip-bg);
         font-size: 11px;
+        white-space: nowrap;
       }
-      .token-chip .lbl { color: var(--muted); }
-      .token-chip .val { font-weight: 600; font-variant-numeric: tabular-nums; }
+      .token-chip .lbl { color: var(--muted); white-space: nowrap; }
+      .token-chip .val { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
       .cache-row {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 6px;
+        gap: 8px;
         margin-top: 8px;
         font-size: 11px;
+        white-space: nowrap;
       }
       .pool-list {
         display: flex;
@@ -478,6 +492,8 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         background: rgba(10, 122, 255, 0.14);
         color: var(--tone-ok);
         font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .bucket-row {
         display: flex;
@@ -488,7 +504,9 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
         font-size: 10.5px;
+        white-space: nowrap;
       }
       .bucket-meta .lbl { color: var(--muted); }
       .bucket-meta .val { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -723,6 +741,9 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     const r2 = overlayShadow?.querySelector('.root');
     if (r1) r1.classList.toggle('is-dark', isDark);
     if (r2) r2.classList.toggle('is-dark', isDark);
+    try {
+      onThemeChange?.(isDark);
+    } catch {}
   }
 
   function renderPopoverContent(isZh) {

@@ -488,3 +488,43 @@ test('Swarm 子帧引擎：非 Swarm 协议绝不注入，合法 Swarm 帧正常
   okEnv.window.__agZhSetLang('en');
   assert.equal(overviewText.nodeValue, 'Overview');
 });
+
+test('深浅色主题守卫：透明背景 rgba(0, 0, 0, 0) 的浅色窗口绝不可误判为深色模式', () => {
+  const runWithTheme = ({ bodyClass = '', bg = 'rgba(0, 0, 0, 0)', color = 'rgb(0, 0, 0)', colorScheme = '' }) => {
+    const env = createMiniDom();
+    env.body.className = bodyClass;
+    env.sandbox.getComputedStyle = () => ({ backgroundColor: bg, color, colorScheme });
+    vm.runInNewContext(MAIN_OVERLAY, env.sandbox);
+    const toggleBtn = env.body.childNodes.find((el) => el.tagName === 'BUTTON' && el.getAttribute('data-ag-zh-ui') === '1');
+    assert.ok(toggleBtn, '应挂载中英切换胶囊');
+    const zhSeg = toggleBtn.childNodes.find((el) => el.textContent === '中');
+    assert.ok(zhSeg, '应包含中文段');
+    return zhSeg.style.color;
+  };
+
+  // 浅色 Antigravity 窗口：body 透明 + theme-light → 必须判为浅色 (#0A7AFF)
+  assert.equal(
+    runWithTheme({ bodyClass: 'theme-standalone theme-light', bg: 'rgba(0, 0, 0, 0)', color: 'rgb(0, 0, 0)', colorScheme: 'light' }),
+    '#0A7AFF',
+    '透明背景 + theme-light 窗口必须判为浅色模式'
+  );
+
+  // 即使没有显式类名与 color-scheme，只要背景透明且正文文字为黑色 → 仍判为浅色
+  assert.equal(
+    runWithTheme({ bodyClass: '', bg: 'rgba(0, 0, 0, 0)', color: 'rgb(20, 24, 30)', colorScheme: 'normal' }),
+    '#0A7AFF',
+    '透明背景 + 深色前景色必须判为浅色模式'
+  );
+
+  // 深色窗口：theme-dark 或深色实底 → 必须判为深色 (#64D2FF)
+  assert.equal(
+    runWithTheme({ bodyClass: 'theme-standalone theme-dark', bg: 'rgba(0, 0, 0, 0)', color: 'rgb(240, 244, 248)', colorScheme: 'dark' }),
+    '#64D2FF',
+    'theme-dark 窗口必须判为深色模式'
+  );
+  assert.equal(
+    runWithTheme({ bodyClass: '', bg: 'rgb(24, 24, 27)', color: 'rgb(240, 244, 248)', colorScheme: '' }),
+    '#64D2FF',
+    '深色实底背景必须判为深色模式'
+  );
+});
