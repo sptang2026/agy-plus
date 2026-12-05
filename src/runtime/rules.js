@@ -257,6 +257,9 @@ export function translateDynamic(valNorm, contextEl, options = {}) {
   if ((m = valNorm.match(/^Show ([\d,]+) breakdowns?$/i))) {
     return `显示 ${m[1]} 项明细`;
   }
+  if ((m = valNorm.match(/^Hide ([\d,]+) breakdowns?$/i))) {
+    return `隐藏 ${m[1]} 项明细`;
+  }
   if ((m = valNorm.match(/^Rules \(([\d,]+) tokens\) ([\d.]+%)$/i))) {
     return `规则（${m[1]} Token）${m[2]}`;
   }
@@ -296,11 +299,29 @@ export function translateDynamic(valNorm, contextEl, options = {}) {
   }
 
   // 6. 额度重置与刷新提示
+  if (
+    (m = valNorm.match(
+      /^You have (?:hit|reached|used all of) your (.+?) limit,\s*it (?:will (?:fully )?refresh|refreshes) in (.+?)\.\s*If on a supported paid plan,\s*you can use AI credits in the interim or upgrade to a higher tier\.?$/i
+    ))
+  ) {
+    const limitZh = LIMIT_MAP[m[1].trim().toLowerCase()] ?? m[1].trim();
+    return `您的${limitZh}额度已耗尽，将在 ${formatDuration(m[2])}后刷新。若您使用受支持的付费套餐，在此期间可使用 AI 额度或升级至更高档位。`;
+  }
+  if (
+    (m = valNorm.match(
+      /^You have (?:hit|reached|used all of) your (.+?) limit,\s*the (.+?) limit does not currently apply\.\s*Your (.+?) limit will (?:fully )?refresh in (.+?)\.?$/i
+    ))
+  ) {
+    const limit1Zh = LIMIT_MAP[m[1].trim().toLowerCase()] ?? m[1].trim();
+    const limit2Zh = LIMIT_MAP[m[2].trim().toLowerCase()] ?? m[2].trim();
+    const limit3Zh = LIMIT_MAP[m[3].trim().toLowerCase()] ?? m[3].trim();
+    return `您的${limit1Zh}额度已耗尽，${limit2Zh}额度当前不适用。您的${limit3Zh}额度将在 ${formatDuration(m[4])}后完全重置。`;
+  }
   if ((m = valNorm.match(/^You have (?:used some of|reached) your (.+?) limit,? it will (?:fully )?refresh in (.+?)\.?$/i))) {
     const limitZh = LIMIT_MAP[m[1].trim().toLowerCase()] ?? m[1].trim();
     return `您已使用部分${limitZh}额度，将在 ${formatDuration(m[2])}后完全重置。`;
   }
-  if ((m = valNorm.match(/^You have used all of your (.+?) limit,? it will (?:fully )?refresh in (.+?)\.?$/i))) {
+  if ((m = valNorm.match(/^You have (?:hit|used all of) your (.+?) limit,?\s*it (?:will (?:fully )?refresh|refreshes) in (.+?)\.?$/i))) {
     const limitZh = LIMIT_MAP[m[1].trim().toLowerCase()] ?? m[1].trim();
     return `您的${limitZh}额度已耗尽，将在 ${formatDuration(m[2])}后完全重置。`;
   }

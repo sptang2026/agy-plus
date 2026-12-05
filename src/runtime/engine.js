@@ -416,7 +416,14 @@
     '.notranslate',
   ].join(', ');
 
-  const SAFE_FORCE_ATTRS = new Set(['Archive conversation', 'Pin conversation', 'More options', 'Message input']);
+  const SAFE_FORCE_ATTRS = new Set([
+    'Archive conversation',
+    'Pin conversation',
+    'More options',
+    'Message input',
+    'Search settings',
+    'Enter API key',
+  ]);
 
   function isEditableElement(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
@@ -554,7 +561,7 @@
   function translateElement(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return;
     if (element.closest?.('[data-ag-zh-ui="1"]')) return;
-    if (shouldSkipAttrs(element) && !hasSafeForceAttr(element)) return;
+    const skipAll = shouldSkipAttrs(element);
 
     for (const attr of ATTRS) {
       const cur = element.getAttribute?.(attr);
@@ -563,6 +570,7 @@
       const rec = attrMap?.get(attr);
       // 若之前翻过，基于 orig 重新计算（支持开关切换后重算）
       const sourceText = rec && rec.zh === cur ? rec.orig : cur;
+      if (skipAll && !SAFE_FORCE_ATTRS.has(sourceText)) continue;
       if (!sourceText || !/[A-Za-z]/.test(sourceText)) continue;
       const translated = translateString(sourceText, element);
       if (translated !== sourceText) {
@@ -689,7 +697,10 @@
     }
     if (root.nodeType === Node.ELEMENT_NODE) {
       if (root.closest?.('[data-ag-zh-ui="1"]')) return;
-      if (isEditableElement(root)) return;
+      if (isEditableElement(root)) {
+        translateElement(root);
+        return;
+      }
       translateElement(root);
       translateFragmentChildren(root);
       if (root.shadowRoot) translateTree(root.shadowRoot);
@@ -2006,7 +2017,7 @@
         if (m.type === 'characterData') {
           enqueueNode(m.target);
         } else if (m.type === 'attributes') {
-          if (m.target && !shouldSkipAttrs(m.target)) translateElement(m.target);
+          if (m.target) translateElement(m.target);
         } else if (m.type === 'childList') {
           for (const added of m.addedNodes) {
             enqueueNode(added);

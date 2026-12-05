@@ -35,6 +35,19 @@ test('动态规则：耗时、工具摘要、额度、权限与快捷键后缀',
   assert.equal(translateDynamic('Gemini 4 Neon (XHigh)'), 'Gemini 4 Neon (超高)');
   assert.equal(translateDynamic('Resets in 6d 23h'), '6d 23h 后重置');
   assert.equal(translateDynamic('Resets in <1m'), '<1m 后重置');
+  assert.equal(translateDynamic('Hide 3 breakdowns'), '隐藏 3 项明细');
+  assert.equal(
+    translateDynamic(
+      'You have hit your weekly limit, it refreshes in 3 days, 21 hours. If on a supported paid plan, you can use AI credits in the interim or upgrade to a higher tier.'
+    ),
+    '您的每周额度已耗尽，将在 3 天 21 小时后刷新。若您使用受支持的付费套餐，在此期间可使用 AI 额度或升级至更高档位。'
+  );
+  assert.equal(
+    translateDynamic(
+      'You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully refresh in 3 days, 21 hours.'
+    ),
+    '您的每周额度已耗尽，5 小时额度当前不适用。您的每周额度将在 3 天 21 小时后完全重置。'
+  );
 
   const shortcutRes = translateWithShortcut('Cancel (⌃C)', (k) => (k === 'Cancel' ? '取消' : null));
   assert.equal(shortcutRes, '取消 (⌃C)');
@@ -229,10 +242,12 @@ function createMiniDom({ protocol = 'http:', hostname = '127.0.0.1', pathname = 
 
   let observerInstances = 0;
   let disconnectedObservers = 0;
+  let lastObserver = null;
   class FakeMutationObserver {
     constructor(cb) {
       this.cb = cb;
       observerInstances += 1;
+      lastObserver = this;
     }
     observe() {}
     disconnect() {
@@ -271,6 +286,7 @@ function createMiniDom({ protocol = 'http:', hostname = '127.0.0.1', pathname = 
     document,
     body,
     getObserverStats: () => ({ observerInstances, disconnectedObservers }),
+    triggerMutations: (mutations) => lastObserver?.cb?.(mutations),
   };
 }
 
@@ -361,7 +377,36 @@ test('前端主引擎：静态/动态翻译、安全隔离、WeakMap 无损还�
   const greetText = document.createTextNode("Good to see you, Will. What's next?");
   greetEl.appendChild(greetText);
 
-  for (const el of [btn, labelEl, customKeepEl, customOverrideEl, badgeWrap, normalNewBtn, slashGoal, customKeepDot, customPunctDot, ellipsisEl, defaultDotEl, slashSwarm, emptyAutoP, noMatchP, codeEl, aiEl, greetEl]) {
+  // 设置页搜索框占位符、API Key 输入框、Google AI Studio 拆段、下拉框默认项、明细按钮与远程自动化文案
+  const searchSettingsInput = document.createElement('input');
+  searchSettingsInput.setAttribute('placeholder', 'Search settings');
+  searchSettingsInput.setAttribute('title', 'Settings');
+  document.activeElement = searchSettingsInput;
+
+  const apiKeyInput = document.createElement('input');
+  apiKeyInput.setAttribute('placeholder', 'Enter API key');
+
+  const apiKeyHint = document.createElement('p');
+  apiKeyHint.appendChild(document.createTextNode('Add '));
+  const apiKeyLink = document.createElement('a');
+  apiKeyLink.appendChild(document.createTextNode('your Google AI Studio key'));
+  apiKeyHint.appendChild(apiKeyLink);
+  apiKeyHint.appendChild(document.createTextNode(' to use Gemini models at API pricing for chats on this computer.'));
+
+  const presetCombo = document.createElement('button');
+  presetCombo.setAttribute('role', 'combobox');
+  const presetText = document.createTextNode('Default Light');
+  presetCombo.appendChild(presetText);
+
+  const hideBreakdownBtn = document.createElement('button');
+  const hideBreakdownText = document.createTextNode('Hide breakdown');
+  hideBreakdownBtn.appendChild(hideBreakdownText);
+
+  const remoteConnectBtn = document.createElement('button');
+  const remoteConnectText = document.createTextNode('Connect');
+  remoteConnectBtn.appendChild(remoteConnectText);
+
+  for (const el of [btn, labelEl, customKeepEl, customOverrideEl, badgeWrap, normalNewBtn, slashGoal, customKeepDot, customPunctDot, ellipsisEl, defaultDotEl, slashSwarm, emptyAutoP, noMatchP, codeEl, aiEl, greetEl, searchSettingsInput, apiKeyInput, apiKeyHint, presetCombo, hideBreakdownBtn, remoteConnectBtn]) {
     body.appendChild(el);
   }
 
@@ -392,6 +437,23 @@ test('前端主引擎：静态/动态翻译、安全隔离、WeakMap 无损还�
   assert.equal(codeText.nodeValue, 'Cancel', 'code 标签内不得翻译');
   assert.equal(aiText.nodeValue, 'Settings', 'AI 回复正文不得翻译');
   assert.equal(greetText.nodeValue, "Good to see you, Will. What's next?", '开屏问候语必须保持英文');
+  assert.equal(searchSettingsInput.getAttribute('placeholder'), '搜索设置', '聚焦状态下的 Search settings 占位符也必须翻译');
+  assert.equal(searchSettingsInput.getAttribute('title'), 'Settings', '聚焦状态下同元素的非豁免 title 属性不得被误翻');
+  // 模拟聚焦态输入框收到属性重写时，MutationObserver 也仅按单个属性豁免翻译 placeholder
+  searchSettingsInput.setAttribute('placeholder', 'Search settings');
+  searchSettingsInput.setAttribute('title', 'Settings');
+  env.triggerMutations([{ type: 'attributes', target: searchSettingsInput }]);
+  assert.equal(searchSettingsInput.getAttribute('placeholder'), '搜索设置', '聚焦态收到 placeholder 属性变更时仍必须翻译');
+  assert.equal(searchSettingsInput.getAttribute('title'), 'Settings', '聚焦态收到属性变更时同元素 title 不得被误翻');
+  assert.equal(apiKeyInput.getAttribute('placeholder'), '输入 API 密钥');
+  assert.equal(
+    apiKeyHint.textContent,
+    '添加 您的 Google AI Studio 密钥 即可在本机的对话中按 API 定价使用 Gemini 模型。',
+    'API Keys 说明拆段必须完整翻译'
+  );
+  assert.equal(presetText.nodeValue, 'Default Light', '下拉框官方默认项必须保持英文');
+  assert.equal(hideBreakdownText.nodeValue, '隐藏明细');
+  assert.equal(remoteConnectText.nodeValue, '连接');
   assert.equal(document.documentElement.lang, 'zh-CN');
 
   // 2) 验证悬浮球已挂载且数量唯一
@@ -408,6 +470,8 @@ test('前端主引擎：静态/动态翻译、安全隔离、WeakMap 无损还�
   assert.equal(labelText.nodeValue, 'React Updated Text', 'App 更新后的文本绝不能被旧原文覆写');
   assert.equal(emptyAutoP.textContent, 'No automations yet', '切回英文时拆段节点必须无损还原');
   assert.equal(noMatchP.textContent, 'No automations match “daily”.', '切回英文时搜索无匹配拆段必须无损还原');
+  assert.equal(searchSettingsInput.getAttribute('placeholder'), 'Search settings', '切回英文时占位符必须还原');
+  assert.equal(apiKeyHint.textContent, 'Add your Google AI Studio key to use Gemini models at API pricing for chats on this computer.');
   assert.equal(document.documentElement.lang, 'en');
 
   // 再切回中文
