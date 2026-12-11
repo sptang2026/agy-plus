@@ -1,6 +1,7 @@
 /**
  * AntiGravity 2.0 桌面版底栏液态玻璃极简岛（样稿 C）与智能压缩上下文提醒模块
  * 纯原生 DOM + Shadow DOM 零外部依赖，复用 Apple 液态水滴透镜折射光学体系
+ * 支持 Google 订阅额度监控与 Google AI Studio API Key (BYOK) 实时花费/预算监控
  * 由 tools/build.mjs 内联至浏览器主 Overlay 中运行
  */
 
@@ -11,6 +12,8 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     '[data-side-panel-composer], [data-testid="side-question-tab-content"], [data-testid="subagent-tab-composer"], [data-testid="voice-dock-composer"]';
   const RING_RADIUS = 6.5;
   const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+  const SPEND_CAP_URL = 'https://aistudio.google.com/spend';
+  const MAX_BUDGET_USD = 1_000_000;
   const docToken = `hud-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
 
   let enabled = isEnabled !== false;
@@ -26,14 +29,19 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
   let lastAnchorEl = null;
   let mounted = false;
   let pinned = false;
-  let hoveringPill = false;
-  let hoveringPopover = false;
-  let hoverOpenTimer = null;
-  let hoverCloseTimer = null;
+  let editingBudget = false;
+  let budgetDraftScope = 'month';
+  let budgetDraftLimit = '';
+  let budgetDraftBase = '';
+  let budgetSeq = 0;
+  let pendingBudgetUpdate = null;
+  let localBudgetOverride = null;
+  let budgetErrorText = '';
   let mountCheckTimer = null;
   let themePollTimer = null;
   let lastDark = null;
   let lastRenderKey = '';
+  let lastPopoverHtml = '';
 
   // 每个会话独立的压缩提醒忽略级别：Map<convKey, 'warn' | 'critical'>
   const dismissedLevels = new Map();
@@ -124,6 +132,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
       hasComposer: Boolean(footer),
       hudEnabled: enabled,
       docToken,
+      ...(pendingBudgetUpdate ? { budgetUpdate: pendingBudgetUpdate } : {}),
     };
   }
 
@@ -152,11 +161,96 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     return snapshot.context;
   }
 
+  function emptyApiBucket(unavailable = false) {
+    return {
+      requests: 0,
+      conversations: 0,
+      uncachedIn: 0,
+      cachedIn: 0,
+      output: 0,
+      thinking: 0,
+      totalOut: 0,
+      totalTokens: 0,
+      costUsd: unavailable ? null : 0,
+      unpricedRequests: 0,
+      cacheHitRatePct: null,
+    };
+  }
+
+  function effectiveApiUsage() {
+    const raw = snapshot?.apiUsage;
+    if (!raw || typeof raw !== 'object') return null;
+    const isUnavailable = raw.status === 'unavailable';
+    const pageConvId = currentPageConversationId();
+    const convMatched = pageConvId === (snapshot?.conversationId ?? null);
+    const scopedCurrent = convMatched ? raw.current : emptyApiBucket(isUnavailable);
+    if (!localBudgetOverride) {
+      return convMatched ? raw : { ...raw, current: scopedCurrent };
+    }
+    const scope = localBudgetOverride.scope === 'today' ? 'today' : 'month';
+    const limitUsd = localBudgetOverride.limitUsd;
+    const baselineSpentUsd = Number(localBudgetOverride.baselineSpentUsd || 0);
+    if (isUnavailable) {
+      return {
+        ...raw,
+        current: scopedCurrent,
+        budget: {
+          ...(raw.budget || {}),
+          limitUsd,
+          baselineSpentUsd,
+          scope,
+          spentUsd: null,
+          remainingUsd: null,
+          remainingPct: null,
+        },
+      };
+    }
+    const tracked = scope === 'today' ? Number(raw.today?.costUsd || 0) : Number(raw.month?.costUsd || 0);
+    const spentUsd = Math.round((tracked + baselineSpentUsd) * 10000) / 10000;
+    const remainingUsd = limitUsd !== null ? Math.round((limitUsd - spentUsd) * 10000) / 10000 : null;
+    const remainingPct =
+      limitUsd !== null && limitUsd > 0
+        ? Math.max(0, Math.min(100, Math.round(((limitUsd - spentUsd) / limitUsd) * 100)))
+        : null;
+    return {
+      ...raw,
+      current: scopedCurrent,
+      budget: {
+        ...(raw.budget || {}),
+        limitUsd,
+        baselineSpentUsd,
+        scope,
+        spentUsd,
+        remainingUsd,
+        remainingPct,
+      },
+    };
+  }
+
   function formatCompactTokens(num) {
     if (!Number.isFinite(num) || num < 0) return '--';
     if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(num >= 10_000_000 ? 1 : 2)}M`;
     if (num >= 1_000) return `${(num / 1_000).toFixed(num >= 100_000 ? 0 : 1)}K`;
     return String(Math.round(num));
+  }
+
+  function formatUsd(num) {
+    if (!Number.isFinite(num)) return '--';
+    const neg = num < 0;
+    const abs = Math.abs(num);
+    if (abs === 0) return '$0.00';
+    if (abs < 0.01) return neg ? '-<$0.01' : '<$0.01';
+    if (abs >= 1000) return `${neg ? '-' : ''}$${Math.round(abs).toLocaleString('en-US')}`;
+    return `${neg ? '-' : ''}$${abs.toFixed(2)}`;
+  }
+
+  function formatUsdCompact(num) {
+    if (!Number.isFinite(num)) return '--';
+    const abs = Math.max(0, num);
+    if (abs === 0) return '$0.00';
+    if (abs < 0.01) return '<$0.01';
+    if (abs >= 100) return `$${Math.round(abs)}`;
+    return `$${abs.toFixed(2)}`;
   }
 
   function formatClockTime(tsMs) {
@@ -204,6 +298,14 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     return 'good';
   }
 
+  function budgetToneOf(budget) {
+    if (!budget || budget.limitUsd === null) return 'ok';
+    if (budget.remainingUsd !== null && budget.remainingUsd <= 0) return 'crit';
+    if (budget.remainingPct !== null && budget.remainingPct < 15) return 'crit';
+    if (budget.remainingPct !== null && budget.remainingPct < 35) return 'warn';
+    return 'good';
+  }
+
   function escapeHtml(str) {
     return String(str ?? '')
       .replace(/&/g, '&amp;')
@@ -225,6 +327,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         --fg: #181c22;
         --muted: rgba(54, 62, 74, 0.62);
         --chip-bg: rgba(15, 23, 42, 0.05);
+        --input-bg: rgba(255, 255, 255, 0.85);
         --track: rgba(15, 23, 42, 0.10);
         --divider: rgba(120, 128, 140, 0.18);
         --glass-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.08) 52%, rgba(240, 244, 250, 0.22) 100%);
@@ -241,7 +344,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
           0 2px 6px rgba(30, 41, 59, 0.07),
           inset 0 1.2px 2px rgba(255, 255, 255, 1),
           inset -1px -1px 2.4px rgba(120, 130, 146, 0.32);
-        --pop-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.84) 0%, rgba(246, 249, 253, 0.72) 100%);
+        --pop-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.90) 0%, rgba(246, 249, 253, 0.82) 100%);
         --pop-border: rgba(134, 142, 154, 0.34);
         --pop-shadow:
           0 20px 46px -10px rgba(30, 41, 59, 0.18),
@@ -261,6 +364,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         --fg: rgba(255, 255, 255, 0.93);
         --muted: rgba(220, 228, 240, 0.58);
         --chip-bg: rgba(255, 255, 255, 0.065);
+        --input-bg: rgba(15, 19, 27, 0.72);
         --track: rgba(255, 255, 255, 0.13);
         --divider: rgba(200, 208, 220, 0.16);
         --glass-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.02) 55%, rgba(255, 255, 255, 0.06) 100%);
@@ -276,7 +380,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
           0 12px 28px -8px rgba(0, 0, 0, 0.56),
           inset 0 1px 1.5px rgba(255, 255, 255, 0.46),
           inset -1px -1px 2px rgba(160, 170, 188, 0.30);
-        --pop-bg: linear-gradient(160deg, rgba(32, 37, 46, 0.86) 0%, rgba(22, 26, 34, 0.78) 100%);
+        --pop-bg: linear-gradient(160deg, rgba(32, 37, 46, 0.90) 0%, rgba(22, 26, 34, 0.84) 100%);
         --pop-border: rgba(186, 194, 206, 0.30);
         --pop-shadow:
           0 22px 48px -10px rgba(0, 0, 0, 0.62),
@@ -310,16 +414,14 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         outline: none;
         margin-right: 4px;
         transition:
-          transform 0.24s cubic-bezier(0.32, 0.72, 0, 1),
-          box-shadow 0.22s ease,
-          border-color 0.22s ease,
-          opacity 0.2s ease;
+          box-shadow 0.18s ease,
+          border-color 0.18s ease,
+          opacity 0.18s ease;
       }
       .pill:hover,
       .pill.is-pinned {
         border-color: var(--glass-hover-border);
         box-shadow: var(--glass-hover-shadow);
-        transform: translateY(-0.5px);
       }
       .pill.is-snap-target {
         border-color: var(--tone-ok);
@@ -333,8 +435,17 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
           0 0 0 2.5px rgba(100, 210, 255, 0.24),
           var(--glass-hover-shadow);
       }
-      .pill:active {
-        transform: scale(0.97);
+      .pill.is-budget-crit {
+        border-color: rgba(220, 38, 38, 0.62);
+        box-shadow:
+          0 0 0 2px rgba(220, 38, 38, 0.16),
+          var(--glass-shadow);
+      }
+      .root.is-dark .pill.is-budget-crit {
+        border-color: rgba(251, 113, 133, 0.68);
+        box-shadow:
+          0 0 0 2px rgba(251, 113, 133, 0.20),
+          var(--glass-shadow);
       }
       .metric {
         display: inline-flex;
@@ -355,7 +466,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         animation: softPulse 2.2s ease-in-out infinite;
       }
 
-      /* 固定定位浮层：双列液态玻璃总览卡 + 压缩提醒气泡（永不被父容器 overflow 裁剪） */
+      /* 固定定位浮层：无位移缩放，一帧到位零晃动 */
       .overlay-box {
         position: fixed;
         border-radius: 16px;
@@ -366,33 +477,35 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         -webkit-backdrop-filter: blur(22px) saturate(185%);
         color: var(--fg);
         z-index: 2147483642;
+        visibility: hidden;
         opacity: 0;
-        transform: translateY(6px) scale(0.975);
         pointer-events: none;
-        transition:
-          opacity 0.18s cubic-bezier(0.32, 0.72, 0, 1),
-          transform 0.24s cubic-bezier(0.32, 0.72, 0, 1);
+        transition: opacity 0.12s ease;
       }
       .overlay-box.is-open {
+        visibility: visible;
         opacity: 1;
-        transform: translateY(0) scale(1);
         pointer-events: auto;
       }
       .popover {
-        width: 444px;
+        width: 492px;
         max-width: calc(100vw - 20px);
-        padding: 13px 15px;
+        padding: 14px 16px;
       }
       .pop-grid {
         display: grid;
-        grid-template-columns: 1.12fr 1fr;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
         gap: 14px;
         align-items: start;
+      }
+      .pop-grid > * {
+        min-width: 0;
       }
       .pop-grid.single-col {
         grid-template-columns: 1fr;
       }
       .pop-col-right {
+        min-width: 0;
         padding-left: 14px;
         border-left: 1px solid var(--divider);
       }
@@ -402,6 +515,12 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         justify-content: space-between;
         gap: 8px;
         margin-bottom: 6px;
+      }
+      .sec-title-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
       }
       .sec-title {
         font-weight: 600;
@@ -430,7 +549,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
       .bar-fill {
         height: 100%;
         border-radius: 9999px;
-        transition: width 0.28s ease;
+        transition: width 0.24s ease;
       }
       .token-grid {
         display: grid;
@@ -442,7 +561,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
+        gap: 6px;
         padding: 5px 8px;
         border-radius: 8px;
         background: var(--chip-bg);
@@ -495,6 +614,10 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         white-space: nowrap;
         flex-shrink: 0;
       }
+      .pool-tag.is-muted {
+        background: var(--chip-bg);
+        color: var(--muted);
+      }
       .bucket-row {
         display: flex;
         flex-direction: column;
@@ -510,6 +633,273 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
       }
       .bucket-meta .lbl { color: var(--muted); }
       .bucket-meta .val { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+      /* Google AI Studio API 面板 */
+      .api-card {
+        min-width: 0;
+        border-radius: 11px;
+        padding: 9px 10px;
+        background: var(--chip-bg);
+        border: 1px solid rgba(10, 122, 255, 0.30);
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+      .root.is-dark .api-card {
+        border-color: rgba(100, 210, 255, 0.30);
+      }
+      .api-card.is-warn {
+        border-color: rgba(217, 119, 6, 0.50);
+      }
+      .root.is-dark .api-card.is-warn {
+        border-color: rgba(251, 191, 36, 0.45);
+      }
+      .api-card.is-crit {
+        border-color: rgba(220, 38, 38, 0.60);
+      }
+      .root.is-dark .api-card.is-crit {
+        border-color: rgba(251, 113, 133, 0.58);
+      }
+      .api-alert-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 7px;
+        background: rgba(220, 38, 38, 0.10);
+        border: 1px solid rgba(220, 38, 38, 0.26);
+        color: var(--tone-crit);
+        font-size: 10.5px;
+        font-weight: 600;
+      }
+      .root.is-dark .api-alert-banner {
+        background: rgba(251, 113, 133, 0.14);
+        border-color: rgba(251, 113, 133, 0.30);
+      }
+      .api-cap-guide {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 6px 8px;
+        border-radius: 7px;
+        background: rgba(10, 122, 255, 0.08);
+        border: 1px solid rgba(10, 122, 255, 0.20);
+        font-size: 10px;
+        color: var(--muted);
+        line-height: 1.4;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .api-cap-guide .api-link {
+        white-space: normal;
+      }
+      .root.is-dark .api-cap-guide {
+        background: rgba(100, 210, 255, 0.10);
+        border-color: rgba(100, 210, 255, 0.22);
+      }
+      .api-link {
+        font-size: 10.5px;
+        color: var(--tone-ok);
+        text-decoration: none;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+      .api-link:hover { text-decoration: underline; }
+      .api-hero {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .api-hero-amount {
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.1;
+      }
+      .api-hero-sub {
+        font-size: 10.5px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .api-budget-box {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding-top: 4px;
+        border-top: 1px solid var(--divider);
+      }
+      .api-budget-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 10.5px;
+      }
+      .api-budget-btn {
+        background: transparent;
+        border: 1px dashed var(--divider);
+        border-radius: 7px;
+        color: var(--muted);
+        font-size: 10.5px;
+        padding: 4px 8px;
+        cursor: pointer;
+        text-align: center;
+        transition: color 0.15s ease, border-color 0.15s ease;
+      }
+      .api-budget-btn:hover {
+        color: var(--fg);
+        border-color: var(--tone-ok);
+      }
+      .api-inline-btn {
+        background: transparent;
+        border: none;
+        color: var(--tone-ok);
+        font-size: 10.5px;
+        font-weight: 500;
+        cursor: pointer;
+        padding: 0 2px;
+      }
+      .api-inline-btn:hover { text-decoration: underline; }
+      .api-form {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding-top: 5px;
+        border-top: 1px solid var(--divider);
+      }
+      .api-form-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      .api-field {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        font-size: 10px;
+        color: var(--muted);
+      }
+      .api-input {
+        width: 100%;
+        height: 24px;
+        padding: 0 6px;
+        border-radius: 6px;
+        border: 1px solid var(--divider);
+        background: var(--input-bg);
+        color: var(--fg);
+        font: 500 11px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        font-variant-numeric: tabular-nums;
+        outline: none;
+      }
+      .api-input:focus {
+        border-color: var(--tone-ok);
+      }
+      .api-scope-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .api-scope-btn {
+        flex: 1;
+        height: 22px;
+        border-radius: 6px;
+        border: 1px solid var(--divider);
+        background: transparent;
+        color: var(--muted);
+        font-size: 10.5px;
+        cursor: pointer;
+      }
+      .api-scope-btn.is-active {
+        border-color: var(--tone-ok);
+        color: var(--tone-ok);
+        background: rgba(10, 122, 255, 0.10);
+        font-weight: 600;
+      }
+      .api-form-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px;
+      }
+      .api-save-btn {
+        border: none;
+        border-radius: 6px;
+        padding: 4px 10px;
+        background: var(--tone-ok);
+        color: #fff;
+        font-size: 10.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .root.is-dark .api-save-btn {
+        color: #0b1220;
+      }
+      .api-ghost-btn {
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        font-size: 10.5px;
+        padding: 4px 6px;
+        cursor: pointer;
+      }
+      .api-ghost-btn:hover { color: var(--fg); }
+      .api-mini-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 6px;
+      }
+      .api-mini-chip {
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+        padding: 4px 7px;
+        border-radius: 7px;
+        background: rgba(120, 128, 140, 0.08);
+        font-size: 10.5px;
+        white-space: nowrap;
+      }
+      .api-mini-chip .lbl { color: var(--muted); }
+      .api-mini-chip .val { font-weight: 600; font-variant-numeric: tabular-nums; }
+      .api-foot-note {
+        font-size: 10px;
+        color: var(--muted);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .sub-quota-section {
+        margin-top: 8px;
+        padding-top: 7px;
+        border-top: 1px solid var(--divider);
+      }
+      .sub-quota-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: var(--muted);
+        margin-bottom: 5px;
+      }
+      .sub-pool-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 10.5px;
+        padding: 3px 0;
+        font-variant-numeric: tabular-nums;
+      }
+      .sub-pool-name {
+        font-weight: 600;
+        color: var(--fg);
+      }
 
       /* 智能压缩上下文提醒轻气泡 */
       .toast {
@@ -571,10 +961,9 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         font-weight: 600;
         color: #fff;
         cursor: pointer;
-        transition: opacity 0.16s ease, transform 0.16s ease;
+        transition: opacity 0.16s ease;
       }
       .toast-primary:hover { opacity: 0.92; }
-      .toast-primary:active { transform: scale(0.97); }
       .toast-dismiss {
         background: transparent;
         border: none;
@@ -641,7 +1030,6 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
 
   function insertCompactCommand() {
     const cmd = '/compact';
-    // 防止会话已切换但旧提醒卡片尚未销毁时误填
     if (snapshot && currentPageConversationId() !== (snapshot.conversationId ?? null)) {
       return 'stale';
     }
@@ -649,7 +1037,6 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     if (input) {
       const existingDraft = readComposerDraftText(input);
       if (existingDraft && existingDraft !== cmd) {
-        // 严禁覆盖用户未发送草稿：保留原文并尝试复制 /compact 到剪贴板
         try {
           navigator.clipboard?.writeText?.(cmd);
           return 'draft-copied';
@@ -697,8 +1084,9 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     if (!boxEl || !hostEl || !hostEl.isConnected) return;
     const pillRect = hostEl.getBoundingClientRect();
     const boxRect = boxEl.getBoundingClientRect();
-    const width = boxRect.width || (boxEl.classList.contains('popover') ? 376 : 286);
-    const height = boxRect.height || 180;
+    // 优先用未受缩放变换影响的真实布局宽高，杜绝二次测量向左侧跳动
+    const width = boxEl.offsetWidth || boxRect.width || (boxEl.classList.contains('popover') ? 492 : 286);
+    const height = boxEl.offsetHeight || boxRect.height || 180;
     let left = pillRect.right - width;
     if (left < 10) left = 10;
     if (left + width > window.innerWidth - 10) left = Math.max(10, window.innerWidth - width - 10);
@@ -710,7 +1098,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
 
   function shouldShowCompactToast() {
     if (!enabled || !snapshot || !hostEl?.isConnected) return null;
-    if (pinned || hoveringPill || hoveringPopover) return null;
+    if (pinned) return null;
     const ctx = activeContextOfSnapshot();
     const advice = ctx?.compactAdvice;
     if (!advice || !advice.shouldNotify || advice.level === 'none') return null;
@@ -746,9 +1134,235 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     } catch {}
   }
 
+  function submitBudgetChange({ limitUsd, baselineSpentUsd, scope }) {
+    budgetSeq += 1;
+    const normalized = {
+      requestId: `${docToken}-${budgetSeq}`,
+      limitUsd: Number.isFinite(limitUsd) && limitUsd > 0 ? Math.round(limitUsd * 10000) / 10000 : null,
+      baselineSpentUsd: Number.isFinite(baselineSpentUsd) && baselineSpentUsd >= 0 ? Math.round(baselineSpentUsd * 10000) / 10000 : 0,
+      scope: scope === 'today' ? 'today' : 'month',
+    };
+    pendingBudgetUpdate = normalized;
+    localBudgetOverride = normalized;
+    budgetErrorText = '';
+    editingBudget = false;
+    lastRenderKey = '';
+    lastPopoverHtml = '';
+    renderPill();
+  }
+
+  function renderApiSection(apiUsage, isZh) {
+    const isUnavailable = apiUsage.status === 'unavailable';
+    const today = apiUsage.today || {};
+    const month = apiUsage.month || {};
+    const current = apiUsage.current || {};
+    const budget = apiUsage.budget || {};
+    const hasBudget = budget.limitUsd !== null && Number.isFinite(budget.limitUsd) && budget.limitUsd > 0;
+    const bTone = isUnavailable ? 'idle' : budgetToneOf(budget);
+    const overBudget = !isUnavailable && hasBudget && Number.isFinite(budget.remainingUsd) && budget.remainingUsd < 0;
+
+    if (isUnavailable) {
+      return `
+        <div class="sec-head">
+          <span class="sec-title-wrap">
+            <span class="sec-title">Google AI Studio</span>
+            <span class="pool-tag ${apiUsage.active ? '' : 'is-muted'}">${apiUsage.active ? 'API Key' : (isZh ? '不可用' : 'Unavailable')}</span>
+          </span>
+          <a class="api-link" href="${SPEND_CAP_URL}" target="_blank" rel="noopener noreferrer">${isZh ? '支出上限/账单 ↗' : 'Spend Cap ↗'}</a>
+        </div>
+        <div class="api-card">
+          <div class="api-hero">
+            <div>
+              <div style="font-size:10px;color:var(--muted);margin-bottom:2px;">${isZh ? '今日预估花费' : "Today's est. spend"}</div>
+              <div class="api-hero-amount" style="color:var(--tone-idle);">--</div>
+            </div>
+            <div class="api-hero-sub">${isZh ? '统计暂不可用' : 'Stats unavailable'}</div>
+          </div>
+          <div class="sec-sub" style="margin-top:0;">
+            ${isZh ? '暂无法读取本机对话数据库（需 Node.js 22.13+ 内置 SQLite），未计入零花费。' : 'Local conversation DB unavailable (Node.js 22.13+ SQLite required).'}
+          </div>
+        </div>
+      `;
+    }
+
+    const topModel = Array.isArray(today.byModel) && today.byModel.length ? today.byModel[0] : null;
+    const cacheText = Number.isFinite(today.cacheHitRatePct)
+      ? `${isZh ? '缓存命中' : 'Cache'} ${Math.round(today.cacheHitRatePct)}%`
+      : '';
+    const modelText = topModel ? `${topModel.model}${today.byModel.length > 1 ? ` +${today.byModel.length - 1}` : ''}` : '';
+    const errHtml = budgetErrorText
+      ? `<div style="font-size:10px;color:var(--tone-crit);">${escapeHtml(budgetErrorText)}</div>`
+      : '';
+
+    let budgetHtml = '';
+    if (editingBudget) {
+      const limitVal = budgetDraftLimit;
+      const baseVal = budgetDraftBase;
+      const activeScope = budgetDraftScope === 'today' ? 'today' : 'month';
+      budgetHtml = `
+        <div class="api-form" data-role="budget-form">
+          <div class="api-cap-guide">
+            <a class="api-link" href="${SPEND_CAP_URL}" target="_blank" rel="noopener noreferrer">${isZh ? '① 去 AI Studio 设支出上限 ↗' : '1. Set Spend Cap in AI Studio ↗'}</a>
+            <span>${isZh ? '② 下方填同一金额，接近上限时本机自动标红' : '2. Enter the same cap below for local red alerts'}</span>
+          </div>
+          <div class="api-form-row">
+            <label class="api-field">
+              <span>${isZh ? '预警上限 (USD)' : 'Alert cap (USD)'}</span>
+              <input type="number" step="any" min="0" class="api-input" data-field="limit" value="${escapeHtml(limitVal)}" placeholder="50" />
+            </label>
+            <label class="api-field">
+              <span>${isZh ? '已用校准 (USD)' : 'Prior spend'}</span>
+              <input type="number" step="any" min="0" class="api-input" data-field="baseline" value="${escapeHtml(baseVal)}" placeholder="0" />
+            </label>
+          </div>
+          <div class="api-scope-row">
+            <button type="button" class="api-scope-btn ${activeScope === 'month' ? 'is-active' : ''}" data-action="scope-month">${isZh ? '按本月统计' : 'This month'}</button>
+            <button type="button" class="api-scope-btn ${activeScope === 'today' ? 'is-active' : ''}" data-action="scope-today">${isZh ? '仅按今日' : 'Today only'}</button>
+          </div>
+          <div class="api-form-actions">
+            ${hasBudget ? `<button type="button" class="api-ghost-btn" data-action="budget-clear">${isZh ? '清除' : 'Clear'}</button>` : ''}
+            <button type="button" class="api-ghost-btn" data-action="budget-cancel">${isZh ? '取消' : 'Cancel'}</button>
+            <button type="button" class="api-save-btn" data-action="budget-save">${isZh ? '保存' : 'Save'}</button>
+          </div>
+        </div>
+      `;
+    } else if (hasBudget) {
+      const remPct = Number.isFinite(budget.remainingPct) ? budget.remainingPct : 0;
+      const scopeLabel = budget.scope === 'today' ? (isZh ? '按今日' : 'Today') : (isZh ? '按本月' : 'Month');
+      const remLabel = overBudget ? (isZh ? '已超预算' : 'Over cap') : (isZh ? '剩余预算' : 'Remaining');
+      const alertBannerHtml =
+        bTone === 'crit'
+          ? `<div class="api-alert-banner"><span>${
+              overBudget
+                ? (isZh ? `已超出上限 ${escapeHtml(formatUsd(Math.abs(budget.remainingUsd)))}` : `Over cap by ${escapeHtml(formatUsd(Math.abs(budget.remainingUsd)))}`)
+                : (isZh ? `接近预算上限 · 仅剩 ${escapeHtml(formatUsd(budget.remainingUsd))} (${remPct}%)` : `Near cap · ${escapeHtml(formatUsd(budget.remainingUsd))} left (${remPct}%)`)
+            }</span><a class="api-link" style="color:var(--tone-crit);" href="${SPEND_CAP_URL}" target="_blank" rel="noopener noreferrer">${isZh ? '去调整 ↗' : 'Adjust ↗'}</a></div>`
+          : '';
+      budgetHtml = `
+        <div class="api-budget-box">
+          ${alertBannerHtml}
+          <div class="api-budget-row">
+            <span style="color:var(--muted);">${escapeHtml(remLabel)} · ${escapeHtml(scopeLabel)}</span>
+            <span style="font-weight:600;color:var(--tone-${bTone});font-variant-numeric:tabular-nums;">
+              ${escapeHtml(formatUsd(budget.remainingUsd))} / ${escapeHtml(formatUsd(budget.limitUsd))}
+            </span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:${remPct}%;background:var(--tone-${bTone});"></div></div>
+          <div class="api-budget-row">
+            <span style="font-size:10px;color:var(--muted);">${isZh ? '已估算消耗' : 'Est. spent'} ${escapeHtml(formatUsd(budget.spentUsd))}</span>
+            <button type="button" class="api-inline-btn" data-action="budget-edit">${isZh ? '调整上限' : 'Edit'}</button>
+          </div>
+        </div>
+      `;
+    } else {
+      budgetHtml = `
+        <div style="display:flex;align-items:center;gap:6px;">
+          <a class="api-budget-btn" style="flex:1;text-decoration:none;color:var(--tone-ok);border-style:solid;border-color:rgba(10,122,255,0.28);" href="${SPEND_CAP_URL}" target="_blank" rel="noopener noreferrer">
+            ${isZh ? '去谷歌设支出上限 ↗' : 'Set Cap in Google ↗'}
+          </a>
+          <button type="button" class="api-budget-btn" style="flex:1;" data-action="budget-edit">
+            ${isZh ? '+ 同步本地预警' : '+ Local alert cap'}
+          </button>
+        </div>
+      `;
+    }
+
+    const reqText = isZh ? `${today.requests || 0} 次` : `${today.requests || 0} req`;
+    const convSuffix = today.conversations
+      ? (isZh ? ` · ${today.conversations} 对话` : ` · ${today.conversations} chat`)
+      : '';
+    const isIncomplete = Boolean(apiUsage.incomplete);
+    const partialTagHtml = isIncomplete
+      ? `<span class="pool-tag is-muted">${isZh ? '部分统计' : 'Partial'}</span>`
+      : '';
+    const hasUnpriced =
+      (today.unpricedRequests || 0) > 0 || (month.unpricedRequests || 0) > 0 || (current.unpricedRequests || 0) > 0;
+    const partialNoteText = isIncomplete
+      ? apiUsage.readFailures > 0
+        ? (isZh ? `${apiUsage.readFailures} 个对话库暂未读出，为部分估算` : `${apiUsage.readFailures} DB unreadable · partial est.`)
+        : hasUnpriced
+          ? (isZh ? '含未定价模型，为部分估算' : 'Includes unpriced models · partial est.')
+          : (isZh ? '部分记录缺时间戳，为部分估算' : 'Some records lack timestamps · partial est.')
+      : '';
+
+    const cardToneClass = hasBudget && (bTone === 'crit' || bTone === 'warn') ? ` is-${bTone}` : '';
+
+    return `
+      <div class="sec-head">
+        <span class="sec-title-wrap">
+          <span class="sec-title">Google AI Studio</span>
+          <span class="pool-tag ${apiUsage.active ? '' : 'is-muted'}">${apiUsage.active ? 'API Key' : (isZh ? '今日已用' : 'Used')}</span>
+          ${partialTagHtml}
+        </span>
+        <a class="api-link" href="${SPEND_CAP_URL}" target="_blank" rel="noopener noreferrer">${isZh ? '账单 ↗' : 'Spend ↗'}</a>
+      </div>
+      <div class="api-card${cardToneClass}">
+        <div class="api-hero">
+          <div>
+            <div style="font-size:10px;color:var(--muted);margin-bottom:2px;">${isZh ? '今日预估花费' : "Today's est. spend"}${escapeHtml(convSuffix)}</div>
+            <div class="api-hero-amount" style="color:${hasBudget ? `var(--tone-${bTone})` : 'var(--fg)'};">${escapeHtml(formatUsd(today.costUsd ?? 0))}</div>
+          </div>
+          <div class="api-hero-sub">${isZh ? '本月' : 'Month'} ${escapeHtml(formatUsd(month.costUsd ?? 0))}</div>
+        </div>
+        ${budgetHtml}
+        ${errHtml}
+        <div class="api-mini-grid">
+          <div class="api-mini-chip"><span class="lbl">${isZh ? '本对话' : 'Chat'}</span><span class="val">${escapeHtml(formatUsd(current.costUsd ?? 0))}</span></div>
+          <div class="api-mini-chip"><span class="lbl">${isZh ? '今日调用' : 'Calls'}</span><span class="val">${escapeHtml(reqText)}</span></div>
+          <div class="api-mini-chip"><span class="lbl">${isZh ? '新输入' : 'Input'}</span><span class="val">${formatCompactTokens(today.uncachedIn ?? 0)}</span></div>
+          <div class="api-mini-chip"><span class="lbl">${isZh ? '输出' : 'Output'}</span><span class="val">${formatCompactTokens(today.totalOut ?? 0)}</span></div>
+        </div>
+        ${
+          partialNoteText
+            ? `<div class="api-foot-note"><span>${escapeHtml(partialNoteText)}</span><span>${escapeHtml(cacheText)}</span></div>`
+            : modelText || cacheText
+              ? `<div class="api-foot-note"><span>${escapeHtml(modelText || (isZh ? '按公开费率估算' : 'Est. by public rates'))}</span><span>${escapeHtml(cacheText)}</span></div>`
+              : `<div class="api-foot-note"><span>${isZh ? '发送消息后自动按公开费率统计' : 'Estimates by public API rates'}</span><span></span></div>`
+        }
+      </div>
+    `;
+  }
+
+  function renderCompactSubscriptionPools(quota, isZh) {
+    const pools = Array.isArray(quota.pools) ? quota.pools : [];
+    if (!pools.length || quota.status === 'paygo') return '';
+    const rowsHtml = pools
+      .map((p) => {
+        const parts = [];
+        if (p.fiveHour) {
+          const t5 = quotaToneOf(p.fiveHour.pct);
+          parts.push(`<span style="color:var(--tone-${t5});font-weight:600;">5h ${p.fiveHour.pct}%</span>`);
+        }
+        if (p.weekly) {
+          const t7 = quotaToneOf(p.weekly.pct);
+          const resetHint = p.weekly.pct === 0 && p.weekly.resetText && p.weekly.resetText !== '--' ? ` (${escapeHtml(p.weekly.resetText)})` : '';
+          parts.push(`<span style="color:var(--tone-${t7});font-weight:600;">${isZh ? '周' : 'Wk'} ${p.weekly.pct}%${resetHint}</span>`);
+        }
+        return `
+          <div class="sub-pool-row">
+            <span class="sub-pool-name">${escapeHtml(p.title)}</span>
+            <span>${parts.join(' <span style="color:var(--muted);">·</span> ')}</span>
+          </div>
+        `;
+      })
+      .join('');
+    return `
+      <div class="sub-quota-section">
+        <div class="sub-quota-head">
+          <span>${isZh ? '谷歌订阅额度' : 'Google Plan Quota'}</span>
+          <span>${quota.status === 'ready' ? (isZh ? '本机同步' : 'Synced') : '--'}</span>
+        </div>
+        ${rowsHtml}
+      </div>
+    `;
+  }
+
   function renderPopoverContent(isZh) {
     const ctx = activeContextOfSnapshot();
     const quota = snapshot?.quota || { status: 'unavailable', pools: [] };
+    const apiUsage = effectiveApiUsage();
+    const showApiCard = Boolean(apiUsage?.active);
+
     const ctxPctRaw = Number.isFinite(ctx.usagePct) ? ctx.usagePct : null;
     const ctxPct = ctxPctRaw == null ? null : Math.round(ctxPctRaw);
     const ctxTone = ctxToneOf(ctxPctRaw);
@@ -803,9 +1417,16 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
       </div>
     `;
 
-    const showQuotaCol = quota.status !== 'paygo';
+    const showRightCol = showApiCard || quota.status !== 'paygo';
     let rightCol = '';
-    if (showQuotaCol) {
+    if (showApiCard) {
+      rightCol = `
+        <div class="pop-col-right">
+          ${renderApiSection(apiUsage, isZh)}
+          ${renderCompactSubscriptionPools(quota, isZh)}
+        </div>
+      `;
+    } else if (showRightCol) {
       const syncLabel = quota.stale && quota.updatedAtMs
         ? (isZh ? `缓存于 ${formatClockTime(quota.updatedAtMs)}` : `Cached ${formatClockTime(quota.updatedAtMs)}`)
         : quota.status === 'ready'
@@ -865,7 +1486,101 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
       `;
     }
 
-    return `<div class="pop-grid ${showQuotaCol ? '' : 'single-col'}">${leftCol}${rightCol}</div>`;
+    return `<div class="pop-grid ${showRightCol ? '' : 'single-col'}">${leftCol}${rightCol}</div>`;
+  }
+
+  function bindPopoverActions(popEl) {
+    const editBtn = popEl.querySelector?.('[data-action="budget-edit"]');
+    if (editBtn) {
+      editBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        const curBudget = effectiveApiUsage()?.budget || {};
+        budgetDraftScope = curBudget.scope === 'today' ? 'today' : 'month';
+        budgetDraftLimit = curBudget.limitUsd !== null && Number.isFinite(curBudget.limitUsd) && curBudget.limitUsd > 0
+          ? String(curBudget.limitUsd)
+          : '';
+        budgetDraftBase = curBudget.baselineSpentUsd ? String(curBudget.baselineSpentUsd) : '';
+        budgetErrorText = '';
+        editingBudget = true;
+        lastPopoverHtml = '';
+        updateOverlaysVisibility(true);
+      };
+    }
+    const scopeMonthBtn = popEl.querySelector?.('[data-action="scope-month"]');
+    if (scopeMonthBtn) {
+      scopeMonthBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        budgetDraftScope = 'month';
+        scopeMonthBtn.classList?.add('is-active');
+        popEl.querySelector?.('[data-action="scope-today"]')?.classList?.remove('is-active');
+      };
+    }
+    const scopeTodayBtn = popEl.querySelector?.('[data-action="scope-today"]');
+    if (scopeTodayBtn) {
+      scopeTodayBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        budgetDraftScope = 'today';
+        scopeTodayBtn.classList?.add('is-active');
+        popEl.querySelector?.('[data-action="scope-month"]')?.classList?.remove('is-active');
+      };
+    }
+    const saveBtn = popEl.querySelector?.('[data-action="budget-save"]');
+    if (saveBtn) {
+      saveBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        const isZh = lang === 'zh';
+        const limitInput = popEl.querySelector?.('[data-field="limit"]');
+        const baseInput = popEl.querySelector?.('[data-field="baseline"]');
+        const limitVal = String(limitInput?.value ?? '').trim();
+        const baseVal = String(baseInput?.value ?? '').trim();
+        const limitBadInput = Boolean(limitInput?.validity?.badInput);
+        const baseBadInput = Boolean(baseInput?.validity?.badInput);
+        const parsedLimit = limitVal === '' ? null : Number(limitVal);
+        const parsedBase = baseVal === '' ? 0 : Number(baseVal);
+        if (limitBadInput || (limitVal !== '' && (!Number.isFinite(parsedLimit) || parsedLimit <= 0 || parsedLimit > MAX_BUDGET_USD))) {
+          budgetDraftLimit = limitVal;
+          budgetDraftBase = baseVal;
+          budgetErrorText = isZh
+            ? '请输入有效的预算上限（大于 0 且不超过 1,000,000）'
+            : 'Enter a valid budget (> 0 and <= 1,000,000)';
+          lastPopoverHtml = '';
+          updateOverlaysVisibility(true);
+          return;
+        }
+        if (baseBadInput || (baseVal !== '' && (!Number.isFinite(parsedBase) || parsedBase < 0 || parsedBase > MAX_BUDGET_USD))) {
+          budgetDraftLimit = limitVal;
+          budgetDraftBase = baseVal;
+          budgetErrorText = isZh
+            ? '请输入有效的已用校准金额（0 ~ 1,000,000）'
+            : 'Enter valid prior spend (0–1,000,000)';
+          lastPopoverHtml = '';
+          updateOverlaysVisibility(true);
+          return;
+        }
+        submitBudgetChange({
+          limitUsd: parsedLimit,
+          baselineSpentUsd: parsedBase,
+          scope: budgetDraftScope,
+        });
+      };
+    }
+    const clearBtn = popEl.querySelector?.('[data-action="budget-clear"]');
+    if (clearBtn) {
+      clearBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        submitBudgetChange({ limitUsd: null, baselineSpentUsd: 0, scope: 'month' });
+      };
+    }
+    const cancelBtn = popEl.querySelector?.('[data-action="budget-cancel"]');
+    if (cancelBtn) {
+      cancelBtn.onclick = (e) => {
+        e?.stopPropagation?.();
+        editingBudget = false;
+        budgetErrorText = '';
+        lastPopoverHtml = '';
+        updateOverlaysVisibility(true);
+      };
+    }
   }
 
   function renderToastContent(level, isZh) {
@@ -906,20 +1621,30 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     `;
   }
 
-  function updateOverlaysVisibility() {
+  function updateOverlaysVisibility(forcePopoverRender = false) {
     if (!overlayShadow) return;
     const popEl = overlayShadow.querySelector('.popover');
     const toastEl = overlayShadow.querySelector('.toast');
     const isZh = lang === 'zh';
 
-    const showPop = enabled && hostEl?.isConnected && (pinned || hoveringPill || hoveringPopover);
+    const showPop = enabled && hostEl?.isConnected && pinned;
     if (popEl) {
       if (showPop) {
-        popEl.innerHTML = renderPopoverContent(isZh);
-        popEl.classList.add('is-open');
+        if (!editingBudget || forcePopoverRender) {
+          const nextHtml = renderPopoverContent(isZh);
+          if (forcePopoverRender || nextHtml !== lastPopoverHtml) {
+            popEl.innerHTML = nextHtml;
+            lastPopoverHtml = nextHtml;
+            bindPopoverActions(popEl);
+          }
+        }
+        // 先定位再显示，一帧直达目标位置，杜绝先出再左晃
         positionOverlayAbovePill(popEl);
+        popEl.classList.add('is-open');
       } else {
         popEl.classList.remove('is-open');
+        editingBudget = false;
+        lastPopoverHtml = '';
       }
     }
 
@@ -929,8 +1654,8 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         toastEl.classList.remove('tone-warn', 'tone-crit');
         toastEl.classList.add(toastLevel === 'critical' ? 'tone-crit' : 'tone-warn');
         toastEl.innerHTML = renderToastContent(toastLevel, isZh);
-        toastEl.classList.add('is-open');
         positionOverlayAbovePill(toastEl);
+        toastEl.classList.add('is-open');
 
         toastEl.querySelectorAll('[data-action="dismiss"]').forEach((btn) => {
           btn.onclick = (e) => {
@@ -1016,29 +1741,53 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
 
     const ctx = activeContextOfSnapshot();
     const quota = snapshot?.quota || {};
+    const apiUsage = effectiveApiUsage();
+    const isApiMode = Boolean(apiUsage?.active);
+
     const ctxPctRaw = Number.isFinite(ctx.usagePct) ? ctx.usagePct : null;
     const ctxPct = ctxPctRaw == null ? null : Math.round(ctxPctRaw);
-    const qPct = Number.isFinite(quota.headlinePct) ? Math.round(quota.headlinePct) : null;
-    const hideQuota = quota.status === 'paygo';
-
     const ctxTone = ctxToneOf(ctxPctRaw);
-    const qTone = quotaToneOf(qPct);
     const ctxOffset = ctxPctRaw == null ? RING_CIRCUMFERENCE : RING_CIRCUMFERENCE * (1 - Math.min(100, ctxPctRaw) / 100);
-    const qOffset = qPct == null ? RING_CIRCUMFERENCE : RING_CIRCUMFERENCE * (1 - Math.min(100, qPct) / 100);
     const isZh = lang === 'zh';
 
-    const renderKey = `${lang}|${ctxPct}|${qPct}|${hideQuota}|${pinned}|${ctxTone}|${qTone}`;
-    if (renderKey !== lastRenderKey) {
-      lastRenderKey = renderKey;
-      pillBtn.classList.toggle('is-pinned', pinned);
-      pillBtn.title = isZh
-        ? '左环：当前上下文占比｜右环：谷歌剩余额度（悬停看详情，单击钉住）'
-        : 'Left: Context usage | Right: Google quota (hover for details, click to pin)';
-
-      const ctxPulse = ctxPct != null && ctxPct >= 75 ? 'ring-pulse' : '';
+    let rightMetricKey = '';
+    let rightMarkup = '';
+    let isBudgetCrit = false;
+    if (isApiMode) {
+      const apiUnavailable = apiUsage.status === 'unavailable';
+      const todayUsd = !apiUnavailable && Number.isFinite(apiUsage.today?.costUsd) ? apiUsage.today.costUsd : null;
+      const spendLabel = apiUnavailable ? 'API --' : formatUsdCompact(todayUsd ?? 0);
+      const budget = apiUsage.budget || {};
+      const hasBudget = !apiUnavailable && budget.limitUsd !== null && Number.isFinite(budget.limitUsd) && budget.limitUsd > 0;
+      const apiTone = apiUnavailable ? 'idle' : budgetToneOf(budget);
+      isBudgetCrit = hasBudget && apiTone === 'crit';
+      const apiRingPct = apiUnavailable ? 0 : (hasBudget && Number.isFinite(budget.remainingPct) ? budget.remainingPct : 100);
+      const apiOffset = RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(100, apiRingPct)) / 100);
+      const apiPulse = isBudgetCrit ? 'ring-pulse' : '';
+      const textColor = apiUnavailable
+        ? 'var(--muted)'
+        : hasBudget && (apiTone === 'warn' || apiTone === 'crit')
+          ? `var(--tone-${apiTone})`
+          : 'var(--fg)';
+      rightMetricKey = `api:${spendLabel}:${apiTone}:${apiRingPct}:${isBudgetCrit ? 1 : 0}`;
+      rightMarkup = `
+        <span class="metric">
+          <svg class="ring-svg ${apiPulse}" viewBox="0 0 18 18" style="color:var(--tone-${apiTone});">
+            <circle cx="9" cy="9" r="${RING_RADIUS}" fill="none" stroke="var(--track)" stroke-width="2.2"/>
+            <circle cx="9" cy="9" r="${RING_RADIUS}" fill="none" stroke="var(--tone-${apiTone})" stroke-width="2.2"
+              stroke-linecap="round" stroke-dasharray="${RING_CIRCUMFERENCE.toFixed(2)}" stroke-dashoffset="${apiOffset.toFixed(2)}"/>
+          </svg>
+          <span style="color:${textColor};">${escapeHtml(spendLabel)}</span>
+        </span>
+      `;
+    } else {
+      const qPct = Number.isFinite(quota.headlinePct) ? Math.round(quota.headlinePct) : null;
+      const hideQuota = quota.status === 'paygo';
+      const qTone = quotaToneOf(qPct);
+      const qOffset = qPct == null ? RING_CIRCUMFERENCE : RING_CIRCUMFERENCE * (1 - Math.min(100, qPct) / 100);
       const qPulse = qPct != null && qPct < 20 ? 'ring-pulse' : '';
-
-      const quotaMarkup = hideQuota
+      rightMetricKey = `sub:${qPct}:${hideQuota}:${qTone}`;
+      rightMarkup = hideQuota
         ? ''
         : `
           <span class="metric">
@@ -1050,7 +1799,22 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
             <span style="color:${qPct != null && qPct < 50 ? `var(--tone-${qTone})` : 'var(--fg)'};">${qPct == null ? '--' : `${qPct}%`}</span>
           </span>
         `;
+    }
 
+    const renderKey = `${lang}|${ctxPct}|${ctxTone}|${rightMetricKey}|${pinned}`;
+    if (renderKey !== lastRenderKey) {
+      lastRenderKey = renderKey;
+      pillBtn.classList.toggle('is-pinned', pinned);
+      pillBtn.classList.toggle('is-budget-crit', isBudgetCrit);
+      pillBtn.title = isApiMode
+        ? (isZh
+            ? '左环：当前上下文占比｜右环：今日 Google AI Studio API 预估花费（点击查看详情）'
+            : "Left: Context usage | Right: Today's Google AI Studio API est. spend (click for details)")
+        : (isZh
+            ? '左环：当前上下文占比｜右环：谷歌剩余额度（点击查看详情）'
+            : 'Left: Context usage | Right: Google quota (click for details)');
+
+      const ctxPulse = ctxPct != null && ctxPct >= 75 ? 'ring-pulse' : '';
       pillBtn.innerHTML = `
         <span class="metric">
           <svg class="ring-svg ${ctxPulse}" viewBox="0 0 18 18" style="color:var(--tone-${ctxTone});">
@@ -1060,7 +1824,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
           </svg>
           <span style="color:${ctxPct != null && ctxPct >= 75 ? `var(--tone-${ctxTone})` : 'var(--fg)'};">${ctxPct == null ? '--' : `${ctxPct}%`}</span>
         </span>
-        ${quotaMarkup}
+        ${rightMarkup}
       `;
     }
 
@@ -1083,31 +1847,10 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
         <div class="overlay-box toast" role="status" aria-live="polite"></div>
       </div>
     `;
-    const popEl = overlayShadow.querySelector('.popover');
-    popEl.addEventListener('mouseenter', () => {
-      hoveringPopover = true;
-      if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
-    });
-    popEl.addEventListener('mouseleave', () => {
-      hoveringPopover = false;
-      scheduleHoverClose();
-    });
     document.body.appendChild(overlayHost);
     lastDark = null;
+    lastPopoverHtml = '';
     syncThemeClass();
-  }
-
-  function scheduleHoverClose() {
-    if (hoverOpenTimer) {
-      clearTimeout(hoverOpenTimer);
-      hoverOpenTimer = null;
-    }
-    if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
-    hoverCloseTimer = setTimeout(() => {
-      if (!hoveringPill && !hoveringPopover && !pinned) {
-        updateOverlaysVisibility();
-      }
-    }, 180);
   }
 
   function ensureMountedInComposer() {
@@ -1151,21 +1894,10 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     `;
 
     const pillBtn = pillShadow.querySelector('.pill');
-    pillBtn.addEventListener('mouseenter', () => {
-      hoveringPill = true;
-      if (hoverCloseTimer) clearTimeout(hoverCloseTimer);
-      if (hoverOpenTimer) clearTimeout(hoverOpenTimer);
-      hoverOpenTimer = setTimeout(() => {
-        if (hoveringPill) updateOverlaysVisibility();
-      }, 180);
-    });
-    pillBtn.addEventListener('mouseleave', () => {
-      hoveringPill = false;
-      scheduleHoverClose();
-    });
     pillBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       pinned = !pinned;
+      if (!pinned) editingBudget = false;
       pillBtn.setAttribute('aria-expanded', pinned ? 'true' : 'false');
       lastRenderKey = '';
       renderPill();
@@ -1190,6 +1922,22 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
     if (path.includes(hostEl) || path.includes(overlayHost)) return;
     pinned = false;
+    editingBudget = false;
+    const pillBtn = pillShadow?.querySelector('.pill');
+    pillBtn?.setAttribute('aria-expanded', 'false');
+    lastRenderKey = '';
+    renderPill();
+  }
+
+  function onDocKeyDown(e) {
+    if (e?.key !== 'Escape' || !pinned) return;
+    if (editingBudget) {
+      editingBudget = false;
+      lastPopoverHtml = '';
+      updateOverlaysVisibility(true);
+      return;
+    }
+    pinned = false;
     const pillBtn = pillShadow?.querySelector('.pill');
     pillBtn?.setAttribute('aria-expanded', 'false');
     lastRenderKey = '';
@@ -1209,6 +1957,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     mounted = true;
     ensureMountedInComposer();
     document.addEventListener('pointerdown', onDocPointerDown, true);
+    document.addEventListener('keydown', onDocKeyDown, true);
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('scroll', onViewportChange, true);
     if (typeof setInterval === 'function') {
@@ -1234,13 +1983,34 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
   function update(nextSnapshot, expectedDocToken) {
     if (!nextSnapshot || typeof nextSnapshot !== 'object') return false;
     if (expectedDocToken !== undefined && expectedDocToken !== docToken) return false;
+    const isZh = lang === 'zh';
+    if (pendingBudgetUpdate) {
+      const ackId = nextSnapshot.apiUsage?.budget?.appliedRequestId;
+      const failId = nextSnapshot.apiUsage?.budget?.failedRequestId;
+      if (ackId && ackId === pendingBudgetUpdate.requestId) {
+        pendingBudgetUpdate = null;
+        localBudgetOverride = null;
+        budgetErrorText = '';
+      } else if (failId && failId === pendingBudgetUpdate.requestId) {
+        pendingBudgetUpdate = null;
+        localBudgetOverride = null;
+        budgetErrorText =
+          nextSnapshot.apiUsage?.budget?.saveError === 'invalid_value'
+            ? (isZh ? '保存失败：请输入有效金额（0 ~ 1,000,000）' : 'Save failed: enter a valid amount (0–1,000,000)')
+            : (isZh ? '保存失败：本机配置文件不可写' : 'Save failed: config file not writable');
+      }
+    }
     const pageConvId = currentPageConversationId();
     lastObservedConvId = pageConvId;
     if ((nextSnapshot.conversationId ?? null) !== pageConvId) {
-      // 会话已切换：丢弃旧会话上下文，仅保留账号级额度更新
+      // 会话已切换：丢弃旧会话上下文与本对话 API 花费，仅保留账号级额度与今日/本月汇总
+      const nextApi = nextSnapshot.apiUsage
+        ? { ...nextSnapshot.apiUsage, current: emptyApiBucket(nextSnapshot.apiUsage.status === 'unavailable') }
+        : nextSnapshot.apiUsage;
       snapshot = {
         ...nextSnapshot,
         conversationId: pageConvId,
+        apiUsage: nextApi,
         context: {
           status: 'empty',
           usedTokens: null,
@@ -1267,8 +2037,7 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     enabled = Boolean(next);
     if (!enabled) {
       pinned = false;
-      hoveringPill = false;
-      hoveringPopover = false;
+      editingBudget = false;
     }
     ensureMountedInComposer();
     renderPill();
@@ -1279,20 +2048,20 @@ export function createDesktopHudController({ detectDarkTheme, getLang, isEnabled
     if (nextLang === lang) return;
     lang = nextLang;
     lastRenderKey = '';
+    lastPopoverHtml = '';
     renderPill();
   }
 
   function cleanup() {
     mounted = false;
     pinned = false;
-    hoveringPill = false;
-    hoveringPopover = false;
-    if (hoverOpenTimer && typeof clearTimeout === 'function') clearTimeout(hoverOpenTimer);
-    if (hoverCloseTimer && typeof clearTimeout === 'function') clearTimeout(hoverCloseTimer);
+    editingBudget = false;
+    lastPopoverHtml = '';
     if (mountCheckTimer && typeof clearInterval === 'function') clearInterval(mountCheckTimer);
     if (themePollTimer && typeof clearInterval === 'function') clearInterval(themePollTimer);
     if (fillFeedbackTimer && typeof clearTimeout === 'function') clearTimeout(fillFeedbackTimer);
     document.removeEventListener('pointerdown', onDocPointerDown, true);
+    document.removeEventListener('keydown', onDocKeyDown, true);
     window.removeEventListener('resize', onViewportChange);
     window.removeEventListener('scroll', onViewportChange, true);
     try {

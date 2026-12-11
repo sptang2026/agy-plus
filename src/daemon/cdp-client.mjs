@@ -348,6 +348,7 @@ export async function pushDesktopTelemetryToTarget(wsUrl, collector, { appMainPi
     const snapshot = await collector.collect({
       conversationId: pageCtx.conversationId ?? null,
       activeModelName: pageCtx.activeModelName ?? '',
+      budgetUpdate: pageCtx.budgetUpdate ?? null,
     });
     await session.call('Runtime.evaluate', {
       expression:

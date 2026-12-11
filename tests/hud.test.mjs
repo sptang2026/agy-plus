@@ -111,6 +111,40 @@ function createHudTestEnv({ protocol = 'http:', pathname = '/c/conv-abc-123' } =
           if (val.includes('class="overlay-box popover"')) {
             const root = new FakeEl('div');
             const pop = new FakeEl('div');
+            pop.classList.add('popover');
+            pop.offsetWidth = 456;
+            pop.offsetHeight = 240;
+            pop._controls = [];
+            Object.defineProperty(pop, 'innerHTML', {
+              get: () => pop._innerHTML,
+              set: (html) => {
+                pop._innerHTML = String(html);
+                pop._controls = [];
+                for (const action of ['budget-edit', 'budget-save', 'budget-cancel', 'budget-clear', 'scope-month', 'scope-today']) {
+                  if (html.includes(`data-action="${action}"`)) {
+                    const btn = new FakeEl('button');
+                    btn.setAttribute('data-action', action);
+                    pop._controls.push(btn);
+                  }
+                }
+                for (const field of ['limit', 'baseline']) {
+                  const re = new RegExp(`data-field="${field}"[^>]*value="([^"]*)"`);
+                  const m = html.match(re);
+                  if (m) {
+                    const inp = new FakeEl('input');
+                    inp.setAttribute('data-field', field);
+                    inp.value = m[1];
+                    pop._controls.push(inp);
+                  }
+                }
+              },
+            });
+            pop.querySelector = (s) =>
+              pop._controls.find(
+                (el) =>
+                  (el.getAttribute('data-action') && s.includes(`data-action="${el.getAttribute('data-action')}"`)) ||
+                  (el.getAttribute('data-field') && s.includes(`data-field="${el.getAttribute('data-field')}"`))
+              ) || null;
             const toast = new FakeEl('div');
             toast._buttons = [];
             Object.defineProperty(toast, 'innerHTML', {
@@ -520,6 +554,236 @@ test('磁吸锚点与预览光圈：HUD 挂载/隐藏/卸载时准确触发 onAn
     assert.equal(hud.getHostElement(), null);
     footerEl.getBoundingClientRect = origRect;
     assert.equal(hud.getHostElement(), hostEl);
+  } finally {
+    hud?.cleanup();
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.location = prevLocation;
+  }
+});
+
+test('API Key 模式看板与纯点击零晃动交互：悬停不弹出、点击直接定位展示、右环显示今日花费、预算编辑不被刷新覆盖', () => {
+  const env = createHudTestEnv();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocation = globalThis.location;
+  globalThis.window = env.win;
+  globalThis.document = env.doc;
+  globalThis.location = env.location;
+
+  let hud = null;
+  try {
+    hud = createDesktopHudController({
+      detectDarkTheme: () => false,
+      getLang: () => 'zh',
+      isEnabled: true,
+    });
+    hud.start();
+
+    const hostEl = hud.getHostElement();
+    const pillBtn = hostEl.shadowRoot.querySelector('.pill');
+    const overlayHost = env.doc.querySelectorAll('[data-ag-hud-overlay="1"]')[0];
+    const pop = overlayHost.shadowRoot.querySelector('.popover');
+    // 样式中不得包含会触发宽度重算晃动的 scale(0.975)
+    assert.ok(!overlayHost.shadowRoot.innerHTML.includes('scale(0.975)'));
+
+    const apiSnap = {
+      version: 1,
+      updatedAtMs: Date.now(),
+      conversationId: 'conv-abc-123',
+      isGenerating: false,
+      context: {
+        status: 'ready',
+        usedTokens: 80000,
+        maxTokens: 256000,
+        usagePct: 31.25,
+        modelName: 'Gemini 4 Neon',
+        tokens: { uncachedIn: 4000, cachedIn: 76000, output: 1200, thinking: 300 },
+        cacheHitRatePct: 95,
+        lastActivityMs: Date.now() - 5000,
+        justCompacted: false,
+        compactAdvice: { level: 'none', shouldNotify: false },
+      },
+      quota: {
+        status: 'ready',
+        stale: false,
+        updatedAtMs: Date.now(),
+        usingLocalApiKey: true,
+        headlinePct: 0,
+        activePoolId: 'gemini',
+        pools: [
+          {
+            id: 'gemini',
+            title: 'Gemini',
+            active: true,
+            fiveHour: { pct: 100, resetAtMs: Date.now() + 3600000, resetText: '4h 59m' },
+            weekly: { pct: 0, resetAtMs: Date.now() + 86400000, resetText: '1d 19h' },
+          },
+        ],
+      },
+      apiUsage: {
+        status: 'ready',
+        active: true,
+        updatedAtMs: Date.now(),
+        current: { requests: 12, conversations: 1, uncachedIn: 200000, cachedIn: 800000, output: 12000, thinking: 4000, totalOut: 16000, totalTokens: 1016000, costUsd: 0.96, unpricedRequests: 0, cacheHitRatePct: 80 },
+        today: {
+          requests: 666, conversations: 3, uncachedIn: 4450000, cachedIn: 94690000, output: 568000, thinking: 388000, totalOut: 956000, totalTokens: 100096000, costUsd: 41.89, unpricedRequests: 0, cacheHitRatePct: 95.5,
+          byModel: [{ model: 'Gemini 4 Neon', requests: 666, costUsd: 41.89 }],
+        },
+        month: { requests: 666, conversations: 3, uncachedIn: 4450000, cachedIn: 94690000, output: 568000, thinking: 388000, totalOut: 956000, totalTokens: 100096000, costUsd: 41.89, unpricedRequests: 0, cacheHitRatePct: 95.5 },
+        budget: { limitUsd: null, baselineSpentUsd: 0, scope: 'month', sinceMs: null, spentUsd: 41.89, remainingUsd: null, remainingPct: null, updatedAtMs: 0, appliedRev: 0 },
+      },
+    };
+
+    hud.update(apiSnap);
+
+    // 1. API Key 模式下胶囊右环显示今日预估花费，不再显示订阅百分比
+    assert.match(pillBtn.innerHTML, /\$41\.89/);
+    assert.doesNotMatch(pillBtn.innerHTML, />0%</);
+
+    // 2. 鼠标悬停不再触发弹窗（彻底告别悬停误触与左晃）
+    pillBtn.dispatchEvent({ type: 'mouseenter' });
+    assert.equal(pop.classList.contains('is-open'), false);
+
+    // 3. 单击胶囊立即精准定位并展示 Google AI Studio API 面板
+    pillBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(pop.classList.contains('is-open'), true);
+    assert.equal(pop.style.left, `${560 - 456}px`);
+    assert.match(pop.innerHTML, /Google AI Studio/);
+    assert.match(pop.innerHTML, /API Key/);
+    assert.match(pop.innerHTML, /https:\/\/aistudio\.google\.com\/spend/);
+    assert.match(pop.innerHTML, /\$41\.89/);
+    assert.match(pop.innerHTML, /谷歌订阅额度/);
+
+    // 4. 点击设置预算展开表单；编辑期间即使后台推新快照也不得重建表单冲掉输入
+    const editBtn = pop.querySelector('[data-action="budget-edit"]');
+    assert.ok(editBtn);
+    editBtn.onclick({ stopPropagation() {} });
+    const limitInput = pop.querySelector('[data-field="limit"]');
+    const baseInput = pop.querySelector('[data-field="baseline"]');
+    assert.ok(limitInput && baseInput);
+    limitInput.value = '100';
+    baseInput.value = '8.11';
+
+    // 后台刷新到来，输入框值必须纹丝不动
+    hud.update({ ...apiSnap, updatedAtMs: Date.now() + 2000 });
+    assert.equal(pop.querySelector('[data-field="limit"]').value, '100');
+
+    // 5. 点击保存后立刻反映剩余预算 $50.00 / $100.00，并通过唯一 requestId 透传给守护进程持久化
+    pop.querySelector('[data-action="budget-save"]').onclick({ stopPropagation() {} });
+    assert.match(pop.innerHTML, /\$50\.00 \/ \$100\.00/);
+    const pageCtx = hud.readPageContext();
+    const reqId = pageCtx.budgetUpdate?.requestId;
+    assert.ok(typeof reqId === 'string' && reqId.startsWith('hud-') && reqId.endsWith('-1'));
+    assert.equal(pageCtx.budgetUpdate.limitUsd, 100);
+    assert.equal(pageCtx.budgetUpdate.baselineSpentUsd, 8.11);
+    assert.equal(pageCtx.budgetUpdate.scope, 'month');
+
+    // 守护进程回执 appliedRequestId 后清空 pendingBudgetUpdate
+    hud.update({
+      ...apiSnap,
+      apiUsage: {
+        ...apiSnap.apiUsage,
+        budget: { limitUsd: 100, baselineSpentUsd: 8.11, scope: 'month', sinceMs: null, spentUsd: 50, remainingUsd: 50, remainingPct: 50, updatedAtMs: Date.now(), appliedRequestId: reqId, failedRequestId: '', saveError: null },
+      },
+    });
+    assert.equal(hud.readPageContext().budgetUpdate, undefined);
+
+    // 5b. 写盘失败回执必须撤销本地乐观覆盖并明确提示保存失败
+    pop.querySelector('[data-action="budget-edit"]').onclick({ stopPropagation() {} });
+    pop.querySelector('[data-field="limit"]').value = '60';
+    pop.querySelector('[data-action="budget-save"]').onclick({ stopPropagation() {} });
+    const failReqId = hud.readPageContext().budgetUpdate?.requestId;
+    assert.ok(failReqId && failReqId !== reqId);
+    hud.update({
+      ...apiSnap,
+      apiUsage: {
+        ...apiSnap.apiUsage,
+        budget: { limitUsd: 100, baselineSpentUsd: 8.11, scope: 'month', sinceMs: null, spentUsd: 50, remainingUsd: 50, remainingPct: 50, updatedAtMs: Date.now(), appliedRequestId: reqId, failedRequestId: failReqId, saveError: 'write_failed' },
+      },
+    });
+    assert.equal(hud.readPageContext().budgetUpdate, undefined);
+    assert.match(pop.innerHTML, /保存失败/);
+    assert.match(pop.innerHTML, /\$50\.00 \/ \$100\.00/);
+
+    // 5b2. 客户端输入负数或坏数字（badInput 且 value 为空）时当场拦下并保留原预算与表单，不向守护进程发清空请求
+    pop.querySelector('[data-action="budget-edit"]').onclick({ stopPropagation() {} });
+    pop.querySelector('[data-field="limit"]').value = '-1';
+    pop.querySelector('[data-action="budget-save"]').onclick({ stopPropagation() {} });
+    assert.equal(hud.readPageContext().budgetUpdate, undefined);
+    assert.equal(pop.querySelector('[data-field="limit"]')?.value, '-1');
+    assert.match(pop.innerHTML, /有效的预算上限/);
+    const badLimitInput = pop.querySelector('[data-field="limit"]');
+    badLimitInput.value = '';
+    badLimitInput.validity = { badInput: true };
+    pop.querySelector('[data-action="budget-save"]').onclick({ stopPropagation() {} });
+    assert.equal(hud.readPageContext().budgetUpdate, undefined);
+    assert.match(pop.innerHTML, /有效的预算上限/);
+    pop.querySelector('[data-action="budget-cancel"]').onclick({ stopPropagation() {} });
+    assert.match(pop.innerHTML, /\$50\.00 \/ \$100\.00/);
+
+    // 5b3. 存在未读出库或未定价模型时展示「部分统计」提醒
+    hud.update({
+      ...apiSnap,
+      apiUsage: {
+        ...apiSnap.apiUsage,
+        incomplete: true,
+        readFailures: 2,
+      },
+    });
+    assert.match(pop.innerHTML, /部分统计/);
+    assert.match(pop.innerHTML, /2 个对话库暂未读出/);
+
+    // 5b4. 剩余预算低于 15% 时胶囊边框变红（is-budget-crit）且卡片内亮出醒目红色预警条
+    hud.update({
+      ...apiSnap,
+      apiUsage: {
+        ...apiSnap.apiUsage,
+        budget: { limitUsd: 50, baselineSpentUsd: 0, scope: 'month', sinceMs: null, spentUsd: 45, remainingUsd: 5, remainingPct: 10, updatedAtMs: Date.now(), appliedRequestId: '', failedRequestId: '', saveError: null },
+      },
+    });
+    assert.equal(pillBtn.classList.contains('is-budget-crit'), true);
+    assert.match(pop.innerHTML, /api-card is-crit/);
+    assert.match(pop.innerHTML, /接近预算上限/);
+
+    // 5c. 切换会话后，迟到的旧会话快照绝不得把 A 的「本对话 $0.96」串显示到 B
+    env.convView.setAttribute('data-cascade-id', 'conv-new-b');
+    env.location.pathname = '/c/conv-new-b';
+    hud.update(apiSnap);
+    assert.doesNotMatch(pop.innerHTML, /\$0\.96/);
+    assert.match(pop.innerHTML, /本对话<\/span><span class="val">\$0\.00/);
+
+    // 5d. SQLite 不可用时，右环显示 API -- 且看板绝不误报 $0.00
+    hud.update({
+      ...apiSnap,
+      conversationId: 'conv-new-b',
+      apiUsage: {
+        ...apiSnap.apiUsage,
+        status: 'unavailable',
+        current: { ...apiSnap.apiUsage.current, costUsd: null },
+        today: { ...apiSnap.apiUsage.today, costUsd: null },
+        month: { ...apiSnap.apiUsage.month, costUsd: null },
+        budget: { ...apiSnap.apiUsage.budget, spentUsd: null, remainingUsd: null, remainingPct: null },
+      },
+    });
+    assert.match(pillBtn.innerHTML, /API --/);
+    assert.match(pop.innerHTML, /统计暂不可用/);
+    assert.doesNotMatch(pop.innerHTML, /\$0\.00/);
+
+    // 5e. 切回谷歌订阅额度（apiUsage.active === false）时，即使今日曾用过 API，胶囊与总览卡均自动恢复原订阅额度视图
+    hud.update({
+      ...apiSnap,
+      conversationId: 'conv-new-b',
+      quota: { ...apiSnap.quota, usingLocalApiKey: false, headlinePct: 66 },
+      apiUsage: { ...apiSnap.apiUsage, active: false },
+    });
+    assert.match(pillBtn.innerHTML, /66%/);
+    assert.match(pop.innerHTML, /谷歌剩余额度/);
+    assert.doesNotMatch(pop.innerHTML, /Google AI Studio/);
+
+    // 6. 再次点击胶囊关闭面板
+    pillBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(pop.classList.contains('is-open'), false);
   } finally {
     hud?.cleanup();
     globalThis.window = prevWindow;

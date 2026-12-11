@@ -202,7 +202,15 @@ function mayUseHttpProxy() {
 }
 
 function unavailableQuota() {
-  return { status: 'unavailable', stale: false, updatedAtMs: null, headlinePct: null, activePoolId: null, pools: [] };
+  return {
+    status: 'unavailable',
+    stale: false,
+    updatedAtMs: null,
+    headlinePct: null,
+    activePoolId: null,
+    pools: [],
+    usingLocalApiKey: false,
+  };
 }
 
 export function createQuotaFetcher(options = {}) {
@@ -228,7 +236,7 @@ export function createQuotaFetcher(options = {}) {
       headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
       body: '{}',
     });
-    return res.ok ? await res.json() : null;
+    return { ok: Boolean(res?.ok), status: Number(res?.status || 0), data: res?.ok ? await res.json() : null };
   }
 
   async function readQuota() {
@@ -249,19 +257,45 @@ export function createQuotaFetcher(options = {}) {
         const ports = preferredPort != null
           ? (ownedPorts.includes(preferredPort) ? [preferredPort] : [])
           : ownedPorts;
+        const fallbackStatusPorts = [];
         for (const candidate of ports) {
           try {
-            const data = await request(candidate, csrfToken, 'RetrieveUserQuotaSummary');
-            if (!data) continue;
+            const summaryRes = await request(candidate, csrfToken, 'RetrieveUserQuotaSummary');
+            if (!summaryRes.ok || !summaryRes.data) {
+              if (summaryRes.status >= 500) fallbackStatusPorts.push(candidate);
+              continue;
+            }
+            const data = summaryRes.data;
             const pools = readPools(data.response?.groups ?? data.groups, csrfToken);
-            if (pools.length) return { status: 'ready', pools, updatedAtMs: currentTime() };
-            const status = await request(candidate, csrfToken, 'GetUserStatus');
+            const statusRes = await request(candidate, csrfToken, 'GetUserStatus').catch(() => null);
+            const status = statusRes?.ok ? statusRes.data : null;
             const userStatus = status?.response?.userStatus ?? status?.userStatus;
+            const usingLocalApiKey = Boolean(userStatus?.isUsingLocalGeminiApiKey);
+            if (pools.length) return { status: 'ready', pools, usingLocalApiKey, updatedAtMs: currentTime() };
             if (userStatus?.userTier?.id === 'agy-business-paygo-tier') {
-              return { status: 'paygo', pools: [], updatedAtMs: currentTime() };
+              return { status: 'paygo', pools: [], usingLocalApiKey, updatedAtMs: currentTime() };
+            }
+            if (usingLocalApiKey) {
+              return { status: 'ready', pools: [], usingLocalApiKey: true, updatedAtMs: currentTime() };
             }
           } catch {
             // 网络与解析错误可能包含请求详情，直接尝试下一个候选端口。
+          }
+        }
+        // 订阅额度接口临时 5xx 时，仍尝试 GetUserStatus 确认本地 API Key / Paygo 模式，避免隐藏 API 花费与预警
+        for (const candidate of fallbackStatusPorts) {
+          try {
+            const statusRes = await request(candidate, csrfToken, 'GetUserStatus');
+            const status = statusRes?.ok ? statusRes.data : null;
+            const userStatus = status?.response?.userStatus ?? status?.userStatus;
+            if (userStatus?.isUsingLocalGeminiApiKey) {
+              return { status: 'ready', pools: [], usingLocalApiKey: true, updatedAtMs: currentTime() };
+            }
+            if (userStatus?.userTier?.id === 'agy-business-paygo-tier') {
+              return { status: 'paygo', pools: [], usingLocalApiKey: false, updatedAtMs: currentTime() };
+            }
+          } catch {
+            // 忽略单个端口故障，继续兜底尝试下一个
           }
         }
       } catch {
@@ -282,7 +316,10 @@ export function createQuotaFetcher(options = {}) {
     const { result, stale } = lastAttempt;
     if (!result) return unavailableQuota();
     return {
-      status: result.status, stale, updatedAtMs: result.updatedAtMs,
+      status: result.status,
+      stale,
+      updatedAtMs: result.updatedAtMs,
+      usingLocalApiKey: Boolean(result.usingLocalApiKey),
       ...presentPools(result.pools, { activeModelName: input?.activeModelName, nowMs: currentTime() }),
     };
   };
