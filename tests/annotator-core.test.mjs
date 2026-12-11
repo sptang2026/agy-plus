@@ -6,6 +6,7 @@ import {
   compareAnnotationOrder,
   createAnnotationStore,
   formatAnnotationsPayload,
+  parseFormattedAnnotationMessage,
 } from '../src/runtime/annotator-core.js';
 
 function createStorage() {
@@ -169,10 +170,10 @@ test('读取与发送按回复、段落和选区偏移排序', () => {
   const ordered = entries.slice().reverse();
   assert.deepEqual(store.getAllAnnotations(), ordered);
   assert.deepEqual(store.getReadyAnnotations(), ordered);
-  assert.deepEqual(store.buildSendPayload().match(/^\d+\. .+$/gm), ['1. A', '2. B', '3. C', '4. D']);
+  assert.deepEqual(store.buildSendPayload().match(/^批注：.+$/gm), ['批注：A', '批注：B', '批注：C', '批注：D']);
   assert.deepEqual(
-    formatAnnotationsPayload(entries, '', 'zh', { quoteMode: 'anchor' }).match(/^批注：.+$/gm),
-    ['批注：A', '批注：B', '批注：C', '批注：D']
+    formatAnnotationsPayload(entries, '', 'zh', { quoteMode: 'none' }).match(/^\d+\. .+$/gm),
+    ['1. A', '2. B', '3. C', '4. D']
   );
   assert.deepEqual(entries.map((note) => note.comment), ['D', 'C', 'B', 'A']);
 });
@@ -191,7 +192,7 @@ test('排序归一化缺失位置和非有限值，再按创建时间和 id 字�
   assert.equal(compareAnnotationOrder({ id: 'same' }, { id: 'same', orderTuple: [] }), 0);
 });
 
-test('默认仅发批注，支持单条独立切换精简定位或完整原文（2500 字逐字保留不截断）', () => {
+test('默认精简定位，支持单条独立切换仅发批注或完整原文（2500 字逐字保留不截断）', () => {
   const chars = ['甲乙丙丁'.repeat(225), '戊己庚辛'.repeat(200), '壬癸子丑'.repeat(200)];
   assert.equal(chars.join('').length, 2500);
   const lines = [chars[0], '', '  ' + chars[1] + '  ', chars[2]];
@@ -201,14 +202,15 @@ test('默认仅发批注，支持单条独立切换精简定位或完整原文�
   const note = createNote(store, { quote, comment: '  请逐段检查  ' });
   assert.equal(open().getById(note.id).quote, quote);
 
-  // 默认「仅发批注」模式：只发批注内容，完全不带原文
-  assert.equal(formatAnnotationsPayload([note]), '请逐段检查');
-  assert.equal(open().buildSendPayload(), '请逐段检查');
-
-  // 精简首尾定位模式：极短首尾坐标，零上下文干扰
-  const anchorResult = formatAnnotationsPayload([note], '', 'zh', { quoteMode: 'anchor' });
+  // 默认「精简定位」模式：极短首尾坐标，零上下文干扰
+  const anchorResult = formatAnnotationsPayload([note]);
   assert.match(anchorResult, /^1\. 定位「甲乙丙丁甲乙丙丁甲乙丙丁…子丑壬癸子丑壬癸子丑」$/m);
   assert.ok(anchorResult.length < 120, '精简定位模式不应塞入整段长原文');
+  assert.equal(open().buildSendPayload(), anchorResult);
+
+  // 切到「仅发批注」模式：只发批注内容，完全不带原文
+  assert.equal(formatAnnotationsPayload([note], '', 'zh', { quoteMode: 'none' }), '请逐段检查');
+  assert.equal(open().buildSendPayload('', 'zh', { quoteMode: 'none' }), '请逐段检查');
 
   // 切回完整原文模式：2500 字多行引用逐字完整保留
   const expectedFull = [
@@ -228,31 +230,31 @@ test('默认仅发批注，支持单条独立切换精简定位或完整原文�
   assert.equal(open().buildSendPayload('', 'zh', { quoteMode: 'full' }), expectedFull);
 });
 
-test('中英文发送文案支持默认仅发批注、单条混排（部分仅发批注+部分精简定位）、完整原文与主输入框排在最后', () => {
+test('中英文发送文案支持默认精简定位、单条混排（部分仅发批注+部分精简定位）、完整原文与主输入框排在最后', () => {
   const store = createAnnotationStore();
   const n1 = createNote(store, { orderTuple: [0, 0, 0], quote: '引用\n第二行', comment: '  重写\n  保持语气  ' });
   createNote(store, { quote: '不应发送', comment: '  \n' });
 
-  // 默认仅发批注
-  assert.equal(store.buildSendPayload(' \n\t '), '重写\n  保持语气');
-  assert.equal(store.buildSendPayload('补充观点'), '重写\n  保持语气\n\n补充观点');
-
-  // 精简定位 & 完整原文
+  // 默认精简定位
   const zhAnchor = '针对你上面的回复，我的逐条批注如下：\n\n1. 定位「引用 第二行」\n批注：重写\n  保持语气';
   const enAnchor = 'Here are my inline annotations on your response above:\n\n1. Target: "引用 第二行"\nNote: 重写\n  保持语气';
-  assert.equal(store.buildSendPayload(' \n\t ', 'zh', { quoteMode: 'anchor' }), zhAnchor);
-  assert.equal(store.buildSendPayload('', 'en', { quoteMode: 'anchor' }), enAnchor);
-  assert.equal(store.buildSendPayload('  补充观点\n下一行  ', 'zh', { quoteMode: 'anchor' }), zhAnchor + '\n\n补充说明：\n补充观点\n下一行');
-  assert.equal(store.buildSendPayload('  Additional text  ', 'en', { quoteMode: 'anchor' }), enAnchor + '\n\nAdditional note:\nAdditional text');
+  assert.equal(store.buildSendPayload(' \n\t '), zhAnchor);
+  assert.equal(store.buildSendPayload('', 'en'), enAnchor);
+  assert.equal(store.buildSendPayload('  补充观点\n下一行  '), zhAnchor + '\n\n补充说明：\n补充观点\n下一行');
+  assert.equal(store.buildSendPayload('  Additional text  ', 'en'), enAnchor + '\n\nAdditional note:\nAdditional text');
+
+  // 仅发批注
+  assert.equal(store.buildSendPayload(' \n\t ', 'zh', { quoteMode: 'none' }), '重写\n  保持语气');
+  assert.equal(store.buildSendPayload('补充观点', 'zh', { quoteMode: 'none' }), '重写\n  保持语气\n\n补充观点');
 
   const zhFull = '针对你上面的回复，我的逐条批注如下：\n\n1. 原文：\n> 引用\n> 第二行\n批注：重写\n  保持语气';
   const enFull = 'Here are my inline annotations on your response above:\n\n1. Quote:\n> 引用\n> 第二行\nNote: 重写\n  保持语气';
   assert.equal(store.buildSendPayload('', 'zh', { quoteMode: 'full' }), zhFull);
   assert.equal(store.buildSendPayload('', 'en', { quoteMode: 'full' }), enFull);
 
-  // 单条混排：全局默认仅发批注，仅第 2 条单独设为「精简定位」，且底部文本框额外文字排在最后
+  // 单条混排：全局默认精简定位，仅第 1 条单独设为「仅发批注」，且底部文本框额外文字排在最后
   const n2 = createNote(store, { orderTuple: [0, 1, 0], quote: '第二段非常关键需要单独定位的原文内容', comment: '这一段改短一点' });
-  store.setNoteQuoteMode(n2.id, 'anchor');
+  store.setNoteQuoteMode(n1.id, 'none');
   const mixed = store.buildSendPayload('最后这是底部文本框的补充总结');
   assert.equal(
     mixed,
@@ -266,19 +268,57 @@ test('中英文发送文案支持默认仅发批注、单条混排（部分仅�
       '补充说明：\n最后这是底部文本框的补充总结',
     ].join('\n')
   );
-  // 清除单条覆盖后全部回归默认仅发批注
+  // 清除单条覆盖后全部回归默认精简定位
   store.clearAllNoteQuoteModes();
   assert.equal(store.getById(n1.id).quoteMode, null);
   assert.equal(store.getById(n2.id).quoteMode, null);
   assert.equal(
     store.buildSendPayload('最后这是底部文本框的补充总结'),
-    '1. 重写\n  保持语气\n\n2. 这一段改短一点\n\n最后这是底部文本框的补充总结'
+    [
+      '针对你上面的回复，我的逐条批注如下：',
+      '',
+      '1. 定位「引用 第二行」\n批注：重写\n  保持语气',
+      '',
+      '2. 定位「第二段非常关键需要单独定位的原文内容」\n批注：这一段改短一点',
+      '',
+      '补充说明：\n最后这是底部文本框的补充总结',
+    ].join('\n')
   );
 
   store.clearAll();
   assert.equal(store.buildSendPayload('  仅有主输入框  '), '仅有主输入框');
   assert.equal(store.buildSendPayload('  Main input only  ', 'en'), 'Main input only');
   assert.equal(store.buildSendPayload('  \n '), '');
+});
+
+test('parseFormattedAnnotationMessage 精准解析中英文精简定位/完整原文/混排/附件与补充说明，绝不误伤普通消息', () => {
+  const store = createAnnotationStore();
+  const n1 = createNote(store, { orderTuple: [0, 0, 0], quote: '第一段原文内容', comment: '这里改成两句' });
+  store.setAttachmentNames(n1.id, ['ref.png', 'spec.md']);
+  const n2 = createNote(store, { orderTuple: [0, 1, 0], quote: '第二段\n多行原文', comment: '保留这段' });
+  store.setNoteQuoteMode(n2.id, 'full');
+
+  const zhPayload = store.buildSendPayload('整体很棒', 'zh', { quoteMode: 'anchor' });
+  const parsedZh = parseFormattedAnnotationMessage(zhPayload);
+  assert.deepEqual(parsedZh, {
+    lang: 'zh',
+    items: [
+      { index: 1, mode: 'anchor', quote: '第一段原文内容', comment: '这里改成两句', attachments: ['ref.png', 'spec.md'] },
+      { index: 2, mode: 'full', quote: '第二段\n多行原文', comment: '保留这段', attachments: [] },
+    ],
+    extra: '整体很棒',
+  });
+
+  const enPayload = store.buildSendPayload('Ship it', 'en', { quoteMode: 'anchor' });
+  const parsedEn = parseFormattedAnnotationMessage(enPayload);
+  assert.equal(parsedEn.lang, 'en');
+  assert.equal(parsedEn.items.length, 2);
+  assert.equal(parsedEn.items[0].mode, 'anchor');
+  assert.equal(parsedEn.items[1].mode, 'full');
+  assert.equal(parsedEn.extra, 'Ship it');
+
+  assert.equal(parseFormattedAnnotationMessage('普通的聊天消息\n1. 第一点'), null);
+  assert.equal(parseFormattedAnnotationMessage(''), null);
 });
 
 test('查找区分整段和选区，锚点同步后读取和持久化反映新位置', () => {
@@ -522,4 +562,62 @@ test('守卫：双窗口编辑同一条批注时按最新 updatedAt 合并，旧
   reloaded.switchConversation('shared-edit');
   assert.equal(reloaded.getById(note.id).comment, '窗口 A 最新修订版');
   assert.equal(reloaded.getReadyAnnotations().length, 2);
+});
+
+test('守卫：双窗口并发时，A 窗口未收到同步事件即点击 clearAll 只删除 A 明确清空的草稿，绝不覆盖 B 窗口新草稿', () => {
+  const { open } = createStorage();
+  const winA = open();
+  winA.switchConversation('shared-clear');
+  const noteA = createNote(winA, { blockKey: 'b1', orderTuple: [0, 0, 0], quote: '段落一', comment: '窗口 A 草稿' });
+
+  const winB = open();
+  winB.switchConversation('shared-clear');
+  // 窗口 B 新增一条草稿并落盘，窗口 A 尚未收到 storage 同步事件
+  const noteB = createNote(winB, { blockKey: 'b2', orderTuple: [0, 1, 0], quote: '段落二', comment: '窗口 B 新草稿' });
+
+  // 窗口 A 执行 clearAll，只应删除 noteA，绝不可用 A 的旧内存覆盖掉存储里 B 的 noteB
+  const cleared = winA.clearAll();
+  assert.equal(cleared.clearedCount, 1);
+  assert.equal(cleared.canUndoBulk, true);
+
+  const reloadedAfterClear = open();
+  reloadedAfterClear.switchConversation('shared-clear');
+  assert.equal(reloadedAfterClear.getById(noteA.id), null, '窗口 A 明确删除的 noteA 应被移除');
+  assert.equal(reloadedAfterClear.getById(noteB.id)?.comment, '窗口 B 新草稿', '窗口 B 刚保存的 noteB 必须完整保留');
+
+  // 窗口 A 撤销清空后，两条草稿都应完整保留
+  const undone = winA.undoBulk();
+  assert.equal(undone.restoredCount, 1);
+  const reloadedAfterUndo = open();
+  reloadedAfterUndo.switchConversation('shared-clear');
+  assert.equal(reloadedAfterUndo.getById(noteA.id)?.comment, '窗口 A 草稿');
+  assert.equal(reloadedAfterUndo.getById(noteB.id)?.comment, '窗口 B 新草稿');
+});
+
+test('守卫：双窗口同步时 A 窗口清空的批注在 B 窗口 reloadFromStorage 或新增批注时绝不复活', () => {
+  const { open } = createStorage();
+  const winA = open();
+  winA.switchConversation('shared-no-resurrect');
+  const noteOld = createNote(winA, { blockKey: 'b1', orderTuple: [0, 0, 0], quote: '旧段落', comment: '准备清空的旧批注' });
+
+  const winB = open();
+  winB.switchConversation('shared-no-resurrect');
+  assert.equal(winB.getById(noteOld.id)?.comment, '准备清空的旧批注');
+
+  // 窗口 A 清空旧批注，窗口 B 收到 storage 同步事件并再新增一条新批注
+  winA.clearAll();
+  winB.reloadFromStorage();
+  assert.equal(winB.getById(noteOld.id), null, 'reloadFromStorage 必须同步移除另一窗口已清空的旧批注');
+
+  const noteNew = createNote(winB, { blockKey: 'b2', orderTuple: [0, 1, 0], quote: '新段落', comment: '窗口 B 新批注' });
+  const reloaded = open();
+  reloaded.switchConversation('shared-no-resurrect');
+  assert.equal(reloaded.getById(noteOld.id), null, '窗口 B 新增批注后绝不可把窗口 A 已清空的旧批注写回复活');
+  assert.equal(reloaded.getById(noteNew.id)?.comment, '窗口 B 新批注');
+
+  // 如果窗口 A 撤销清空，窗口 B 再次同步时应能正常恢复
+  winA.undoBulk();
+  winB.reloadFromStorage();
+  assert.equal(winB.getById(noteOld.id)?.comment, '准备清空的旧批注');
+  assert.equal(winB.getById(noteNew.id)?.comment, '窗口 B 新批注');
 });

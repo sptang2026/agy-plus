@@ -20,23 +20,29 @@ export function createDesktopAnnotatorController({
   const OVERLAY_ATTR = 'data-ag-annot-overlay';
   const EDITOR_ATTR = 'data-ag-annot-editor';
   const SLOT_ATTR = 'data-ag-annot-slot';
+  const BUBBLE_VIEW_ATTR = 'data-ag-annot-bubble-view';
+  const INLINE_SEND_ATTR = 'data-ag-annot-inline-send';
   const NON_MAIN_COMPOSER_SELECTOR =
     '[data-side-panel-composer], [data-testid="side-question-tab-content"], [data-testid="subagent-tab-composer"], [data-testid="voice-dock-composer"]';
   const AI_RESPONSE_SELECTOR =
     '[data-testid="planner-response-text"], [data-testid="agent-response"] [data-markdown-root], [data-message-author-role="assistant"]';
+  const USER_MESSAGE_SELECTOR = '[data-testid="user-message-content"]';
   const BLOCK_TAG_SELECTOR = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr';
   const INTERACTIVE_CLICK_SELECTOR =
     'a, button, input, textarea, select, option, summary, label, [role="button"], [role="link"], [contenteditable="true"], [data-ag-zh-ui="1"]';
 
   let enabled = isEnabled !== false;
   let lang = typeof getLang === 'function' ? getLang() : 'zh';
-  const QUOTE_MODE_STORAGE_KEY = 'agZhAnnotQuoteMode';
+  const QUOTE_MODE_STORAGE_KEY = 'agZhAnnotQuoteModeV2';
   let mounted = false;
   let panelOpen = false;
   let quoteMenuOpen = false;
-  let quoteMode = 'none'; // 'none'(默认仅发批注) | 'anchor'(精简定位) | 'full'(完整原文)
+  let quoteMode = 'anchor'; // 'anchor'(默认精简定位) | 'none'(仅发批注) | 'full'(完整原文)
   let editingId = null;
+  let pendingBlockClickDown = null;
+  let lastWindowFocusAt = 0;
   let hoveredBlockEl = null;
+  let lastHoverBtnRect = null;
   let hoverLeaveTimer = null;
   let hoveringHoverBtn = false;
   let pendingSelection = null;
@@ -50,12 +56,17 @@ export function createDesktopAnnotatorController({
   let toastTimer = null;
   let flashTimer = null;
   let submitRetryTimer = null;
+  let submitConfirmTimer = null;
   let maintenanceTimer = null;
   let renderRaf = null;
   let lastDockRenderKey = '';
   let lastInjectedPayload = '';
+  let lastInjectedExtraText = '';
   let lastInjectedConvId = null;
   let lastInjectedSnapshot = null;
+  let injectedAttachmentsConvId = null;
+  let injectedAttachmentsInputEl = null;
+  const injectedAttachmentIds = new Set();
   let inputUndoDebounceTimers = new Map();
 
   let styleEl = null;
@@ -71,7 +82,18 @@ export function createDesktopAnnotatorController({
   let elToBlockMeta = new WeakMap();
   const blockSlots = new Map(); // blockKey -> hostDiv
   const blockSlotRenderKeys = new Map(); // blockKey -> last rendered snapshot key（防止 1.2s 定时器重建微条冲掉打开中的下拉菜单）
+  const enhancedBubbleViews = new Map(); // rawTextEl -> { hostEl, renderKey, expanded }
+  let bubbleEnhanceTimer = null;
+  let inlineSendBtn = null;
+  let readySendBtnEl = null;
+  let voiceSession = null;
+  let postVoiceGuard = null;
+  let voiceMaskTarget = null;
+  let voiceMaskReleaseTimer = null;
+  let internalComposerMutating = false;
+  let lastCleanVoiceBaseline = null; // 记录最近一次批注语音前的干净底框基准，防止连续录第 2/3 条时误把未刷完的残字当成原草稿
   const noteAttachments = new Map(); // noteId -> Array<{ attId, file, name, isImage, previewUrl }>
+  const noteAttachmentConv = new Map(); // noteId -> convId（按会话归属保留附件，切会话再切回不丢失）
   let stashedUndoAttachments = new Map(); // 暂存 6 秒撤销窗口内的附件引用，超时/切会话/卸载时统一释放 previewUrl
   let attSeq = 0;
 
@@ -174,8 +196,17 @@ export function createDesktopAnnotatorController({
     }
     const isExcluded = (btn) => {
       if (!btn || btn.closest?.('[data-ag-zh-ui="1"]')) return true;
+      const tid = String(btn.getAttribute?.('data-testid') || '');
+      if (
+        tid === 'input-cancel-button' ||
+        tid === 'voice-start-button' ||
+        tid === 'model-selector-trigger' ||
+        tid === 'permissions-selector-trigger'
+      ) {
+        return true;
+      }
       const label = `${btn.getAttribute?.('aria-label') || ''} ${btn.getAttribute?.('title') || ''}`;
-      if (/(?:voice|mic|microphone|attach|upload|model|permission|mode|语音|麦克风|附件|模型|权限|模式)/i.test(label)) {
+      if (/(?:voice|mic|microphone|attach|upload|model|permission|mode|cancel|stop|语音|麦克风|附件|模型|权限|模式|取消|停止|中止)/i.test(label)) {
         return true;
       }
       return false;
@@ -196,6 +227,374 @@ export function createDesktopAnnotatorController({
       if (!/(?:stop|cancel|停止|中止)/i.test(label)) return lastBtn;
     }
     return null;
+  }
+
+  function findNativeVoiceButton() {
+    const footer = findMainComposerFooter();
+    if (!footer || !footer.querySelectorAll) return null;
+    const direct = footer.querySelector?.('button[data-tooltip-id="input-send-button-record-tooltip"]');
+    if (direct && !direct.closest?.('[data-ag-zh-ui="1"]')) return direct;
+    const buttons = Array.from(footer.querySelectorAll('button'));
+    for (const btn of buttons) {
+      if (!btn || btn.closest?.('[data-ag-zh-ui="1"]')) continue;
+      if (btn.getAttribute?.('data-testid') === 'voice-start-button') continue;
+      const label = `${btn.getAttribute?.('aria-label') || ''} ${btn.getAttribute?.('title') || ''}`;
+      if (/(?:录制语音备忘|停止录制|record voice memo|record audio|stop recording)/i.test(label)) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function resolveCurrentReactFiber(fiber) {
+    if (!fiber) return null;
+    try {
+      let root = fiber;
+      let hops = 0;
+      while (root && root.return && hops < 2000) {
+        root = root.return;
+        hops += 1;
+      }
+      if (root && root.stateNode && root.stateNode.current && root.stateNode.current !== root && fiber.alternate) {
+        return fiber.alternate;
+      }
+    } catch {}
+    return fiber;
+  }
+
+  function readNativeVoiceActionsFromNode(node, out) {
+    if (!node) return;
+    try {
+      const fiberKey = Object.keys(node).find((k) => k.startsWith('__reactFiber'));
+      if (!fiberKey) return;
+      let f = resolveCurrentReactFiber(node[fiberKey]);
+      for (let i = 0; i < 14 && f; i += 1) {
+        const props = f.memoizedProps;
+        if (props) {
+          if (out.audioPhase === null && typeof props.audioPhase === 'string') {
+            out.audioPhase = props.audioPhase;
+          }
+          if (!out.cancelRecording && typeof props.cancelRecording === 'function') {
+            out.cancelRecording = props.cancelRecording;
+          }
+          if (!out.stopRecording && typeof props.stopRecording === 'function') {
+            out.stopRecording = props.stopRecording;
+          }
+          if (!out.startRecording && typeof props.startRecording === 'function') {
+            out.startRecording = props.startRecording;
+          }
+          if (out.audioPhase !== null && out.cancelRecording && out.stopRecording) break;
+        }
+        f = f.return;
+      }
+    } catch {}
+  }
+
+  function getNativeVoiceActions(btn) {
+    const out = { audioPhase: null, cancelRecording: null, stopRecording: null, startRecording: null };
+    // Antigravity 开启 dictationRework 时，进入 finalizing / submitting 会把原生麦克风按钮整块卸载；
+    // 必须同时回退查 .agy-composer-footer（常驻挂载在 VRd 下方第 1 层）和底栏子控件，并解析 React 18 current Fiber，绝不丢失 finalizing 阶段！
+    const candidates = [];
+    if (btn && btn.isConnected !== false) candidates.push(btn);
+    const footer = findMainComposerFooter();
+    if (footer && footer.isConnected !== false) {
+      candidates.push(footer);
+      try {
+        const extraSelectors = [
+          '[data-tooltip-id="input-send-button-finalizing-tooltip"]',
+          '[data-testid="chat-composer-dictation-finalizing"]',
+          '[data-testid="send-button"]',
+          '[data-testid="send-button-pending"]',
+          '[data-testid="voice-start-button"]',
+        ];
+        for (const sel of extraSelectors) {
+          const el = footer.querySelector?.(sel);
+          if (el && !el.closest?.('[data-ag-zh-ui="1"]')) candidates.push(el);
+        }
+      } catch {}
+    }
+    for (const node of candidates) {
+      readNativeVoiceActionsFromNode(node, out);
+      if (out.audioPhase !== null && out.cancelRecording && out.stopRecording) break;
+    }
+    return out;
+  }
+
+  function getNativeAudioPhase(btn) {
+    return getNativeVoiceActions(btn).audioPhase;
+  }
+
+  function isNativeVoiceRecording(btn) {
+    if (!btn) return false;
+    const phase = getNativeAudioPhase(btn);
+    if (phase) return phase === 'recording';
+    const label = `${btn.getAttribute?.('aria-label') || ''} ${btn.getAttribute?.('title') || ''}`;
+    if (/(?:停止录制|stop recording|recording\b)/i.test(label)) return true;
+    const cls = String(btn.className || '');
+    if (/\bbg-red-500\b/.test(cls)) return true;
+    return btn.getAttribute?.('data-recording') === 'true' || btn.getAttribute?.('aria-pressed') === 'true';
+  }
+
+  function clearMainComposerVoiceMask() {
+    if (voiceMaskReleaseTimer) {
+      clearTimeout(voiceMaskReleaseTimer);
+      voiceMaskReleaseTimer = null;
+    }
+    if (voiceMaskTarget) {
+      const { inputEl, wrapEl } = voiceMaskTarget;
+      try {
+        inputEl?.removeAttribute?.('data-ag-annot-voice-mirror');
+        inputEl?.removeAttribute?.('data-ag-annot-voice-empty');
+        inputEl?.style?.removeProperty?.('--ag-annot-voice-lock-h');
+      } catch {}
+      try {
+        wrapEl?.removeAttribute?.('data-ag-annot-voice-wrap');
+        wrapEl?.removeAttribute?.('data-ag-annot-voice-has-draft');
+        wrapEl?.removeAttribute?.('data-ag-annot-voice-placeholder');
+      } catch {}
+      voiceMaskTarget = null;
+    }
+    if (typeof document !== 'undefined' && document.querySelectorAll) {
+      document.querySelectorAll('[data-ag-annot-voice-mirror="1"]').forEach((el) => {
+        try {
+          el.removeAttribute('data-ag-annot-voice-mirror');
+          el.removeAttribute('data-ag-annot-voice-empty');
+          el.style?.removeProperty?.('--ag-annot-voice-lock-h');
+        } catch {}
+      });
+      document.querySelectorAll('[data-ag-annot-voice-wrap="1"]').forEach((el) => {
+        try {
+          el.removeAttribute('data-ag-annot-voice-wrap');
+          el.removeAttribute('data-ag-annot-voice-has-draft');
+          el.removeAttribute('data-ag-annot-voice-placeholder');
+        } catch {}
+      });
+    }
+  }
+
+  function applyMainComposerVoiceMask(input, origDraft) {
+    clearMainComposerVoiceMask();
+    if (!input || !input.isConnected) return;
+    const isEmpty = !String(origDraft || '').trim();
+    const wrapEl = input.parentElement || null;
+    try {
+      input.setAttribute('data-ag-annot-voice-mirror', '1');
+      if (isEmpty) {
+        input.setAttribute('data-ag-annot-voice-empty', '1');
+      } else {
+        const rectH = input.getBoundingClientRect?.().height;
+        if (rectH && rectH >= 28) {
+          input.style?.setProperty?.('--ag-annot-voice-lock-h', `${Math.round(rectH)}px`);
+        }
+      }
+      if (wrapEl) {
+        let placeholderText = String(origDraft || '').trim();
+        if (isEmpty) {
+          const nativePlaceholder = Array.from(wrapEl.children || []).find(
+            (child) => child !== input && child.tagName === 'P' && String(child.textContent || '').trim()
+          );
+          placeholderText =
+            String(nativePlaceholder?.textContent || '').trim() ||
+            (lang === 'zh' ? '输入任何问题，@ 引用上下文，/ 执行操作' : 'Ask anything, @ to mention, / for workflows');
+        } else {
+          wrapEl.setAttribute('data-ag-annot-voice-has-draft', '1');
+        }
+        wrapEl.setAttribute('data-ag-annot-voice-placeholder', placeholderText);
+        wrapEl.setAttribute('data-ag-annot-voice-wrap', '1');
+      }
+      voiceMaskTarget = { inputEl: input, wrapEl };
+    } catch {}
+  }
+
+  function scheduleReleaseVoiceMaskAfterRestore(input, targetDraft) {
+    if (voiceMaskReleaseTimer) {
+      clearTimeout(voiceMaskReleaseTimer);
+      voiceMaskReleaseTimer = null;
+    }
+    const targetComparable = normalizeComposerComparableText(targetDraft);
+    if (!input || !input.isConnected || normalizeComposerComparableText(readComposerDraftText(input)) === targetComparable) {
+      clearMainComposerVoiceMask();
+      return;
+    }
+    // Lexical setEditorState 在微任务/下一帧异步刷新 DOM：等 DOM 同步干净后再撤遮罩，避免 1 帧闪字
+    let tries = 0;
+    const pollClear = () => {
+      voiceMaskReleaseTimer = null;
+      if (voiceSession) return;
+      tries += 1;
+      if (!input.isConnected || normalizeComposerComparableText(readComposerDraftText(input)) === targetComparable || tries >= 8) {
+        clearMainComposerVoiceMask();
+        return;
+      }
+      voiceMaskReleaseTimer = setTimeout(pollClear, 25);
+    };
+    voiceMaskReleaseTimer = setTimeout(pollClear, 25);
+  }
+
+  function clearComposerInput(input, origEditorState = null) {
+    if (!input) return false;
+    try {
+      const lexicalEditor = input.__lexicalEditor;
+      if (lexicalEditor && origEditorState && typeof lexicalEditor.setEditorState === 'function') {
+        try {
+          lexicalEditor.setEditorState(origEditorState, { tag: 'skip-dom-selection' });
+        } catch {
+          lexicalEditor.setEditorState(origEditorState);
+        }
+        // Lexical setEditorState 提交状态时直接返回 true，绝不可落入 input.textContent = '' 破坏 Lexical 内部节点树
+        return true;
+      }
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+        const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(input, '');
+        else input.value = '';
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
+        return true;
+      }
+      if (input.isContentEditable || input.getAttribute?.('contenteditable') || input.getAttribute?.('data-lexical-editor')) {
+        internalComposerMutating = true;
+        try {
+          selectAllInEditable(input);
+          let cleared = false;
+          try {
+            cleared = typeof document.execCommand === 'function' && document.execCommand('delete', false, null);
+          } catch {}
+          if (!cleared || readComposerDraftText(input).length > 0) {
+            try {
+              input.dispatchEvent(
+                new InputEvent('beforeinput', {
+                  bubbles: true,
+                  cancelable: true,
+                  inputType: 'deleteContentBackward',
+                  data: null,
+                })
+              );
+            } catch {}
+          }
+          if (readComposerDraftText(input).length > 0) {
+            input.textContent = '';
+            input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward', data: null }));
+          }
+        } finally {
+          internalComposerMutating = false;
+        }
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function restoreMainComposerDraft(input, origDraft, origEditorState = null) {
+    if (!input || !input.isConnected) return;
+    const current = readComposerDraftText(input);
+    const target = String(origDraft || '').trim();
+    const lexicalEditor = input.__lexicalEditor;
+    if (lexicalEditor && origEditorState && typeof lexicalEditor.setEditorState === 'function') {
+      try {
+        // 无论同步 DOM 是否已变，均用原子快照同步一次 Lexical 状态（不触碰原生 DOM 节点树，skip-dom-selection 绝不抢批注焦点）
+        try {
+          lexicalEditor.setEditorState(origEditorState, { tag: 'skip-dom-selection' });
+        } catch {
+          lexicalEditor.setEditorState(origEditorState);
+        }
+        try {
+          const activeEl = document.activeElement;
+          if (activeEl === input || (activeEl && input.contains?.(activeEl))) {
+            input.blur?.();
+          }
+        } catch {}
+        return;
+      } catch {}
+    }
+    if (current === target) return;
+    if (!target) {
+      clearComposerInput(input, origEditorState);
+    } else {
+      writeTextIntoComposer(input, origDraft);
+    }
+    try {
+      const activeEl = document.activeElement;
+      if (activeEl === input || (activeEl && input.contains?.(activeEl))) {
+        input.blur?.();
+      }
+    } catch {}
+  }
+
+  function scheduleSafeLexicalRestore(input, origDraft, origEditorState, { refocusPopover = false } = {}) {
+    const run = () => {
+      if (!mounted || !enabled || !input || !input.isConnected) return;
+      restoreMainComposerDraft(input, origDraft, origEditorState);
+      if (refocusPopover && editingId && editorHost && editorRenderedId === editingId) {
+        const ta = editorHost.querySelector('.ag-annot-pop-ta');
+        if (ta && document.activeElement !== ta) {
+          try {
+            ta.focus();
+          } catch {}
+        }
+      }
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(run);
+    } else {
+      Promise.resolve().then(run);
+    }
+  }
+
+  function normalizeForVoiceMatch(text) {
+    return String(text || '')
+      .replace(/[\s,，.。!！?？;；:：、"'“”‘’()（）\[\]【】\-—~～…]+/g, '')
+      .toLowerCase();
+  }
+
+  function isVoiceResidueMatch(candidateText, origDraft, dictatedText) {
+    const cur = String(candidateText || '').trim();
+    const dictated = String(dictatedText || '').trim();
+    if (!cur || !dictated) return false;
+    const base = String(origDraft || '').trim();
+    if (cur === base) return false;
+    const delta = extractVoiceDelta(base, cur);
+    if (cur === dictated || delta === dictated || cur.includes(dictated)) return true;
+    // 原生流式语音在收尾重算时常把半角标点（如 ", "）升级成全角标点（如 "，"），按去标点纯文本做二次比对防止漏判
+    const normDictated = normalizeForVoiceMatch(dictated);
+    if (normDictated.length < 2) return false;
+    const normCur = normalizeForVoiceMatch(cur);
+    const normDelta = normalizeForVoiceMatch(delta);
+    return (
+      normCur === normDictated ||
+      normDelta === normDictated ||
+      normCur.includes(normDictated) ||
+      normDictated.includes(normDelta || normCur)
+    );
+  }
+
+  function extractVoiceDelta(origDraft, curText) {
+    const base = String(origDraft || '').trim();
+    const cur = String(curText || '').trim();
+    if (!cur || cur === base) return '';
+    if (!base) return cur;
+    if (cur.startsWith(base)) return cur.slice(base.length).trim();
+    if (cur.endsWith(base)) return cur.slice(0, cur.length - base.length).trim();
+    let p = 0;
+    const minLen = Math.min(base.length, cur.length);
+    while (p < minLen && base[p] === cur[p]) p += 1;
+    let s = 0;
+    while (s < minLen - p && base[base.length - 1 - s] === cur[cur.length - 1 - s]) s += 1;
+    return cur.slice(p, cur.length - s).trim();
+  }
+
+  function joinNoteVoiceParts(prefix, spoken, suffix) {
+    const cleanSpoken = String(spoken || '').trim();
+    if (!cleanSpoken) return `${prefix}${suffix}`;
+    const needLeadSpace =
+      prefix.length > 0 &&
+      /[A-Za-z0-9]$/.test(prefix) &&
+      /^[A-Za-z0-9]/.test(cleanSpoken);
+    const needTrailSpace =
+      suffix.length > 0 &&
+      /[A-Za-z0-9]$/.test(cleanSpoken) &&
+      /^[A-Za-z0-9]/.test(suffix);
+    return `${prefix}${needLeadSpace ? ' ' : ''}${cleanSpoken}${needTrailSpace ? ' ' : ''}${suffix}`;
   }
 
   function hasActiveStopButton() {
@@ -241,6 +640,19 @@ export function createDesktopAnnotatorController({
       return String(input.value || '').trim();
     }
     return String(input.innerText ?? input.textContent ?? '').trim();
+  }
+
+  // Lexical / Chromium 富文本会把多行粘贴拆成多个 <p> 与 <p><br></p>，导致 innerText 比原文多出连续换行、零宽字符或 NBSP；
+  // 统一归一化换行与不可见空白后再比对正文一致性，既精准识别真实改动，又不被富文本段落换行误杀
+  function normalizeComposerComparableText(text) {
+    return String(text || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\u00A0/g, ' ')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join('\n');
   }
 
   function selectAllInEditable(input) {
@@ -338,6 +750,9 @@ export function createDesktopAnnotatorController({
       if (fileInput) {
         try {
           fileInput.files = dt.files;
+          if (!fileInput.files || fileInput.files.length < dt.files.length) {
+            return false;
+          }
           fileInput.dispatchEvent(new Event('change', { bubbles: true }));
           return true;
         } catch {}
@@ -346,7 +761,8 @@ export function createDesktopAnnotatorController({
         const pasteEv = new Event('paste', { bubbles: true, cancelable: true });
         Object.defineProperty(pasteEv, 'clipboardData', { value: dt });
         inputEl.dispatchEvent(pasteEv);
-        return true;
+        // 降级派发 paste 时，必须确认原生输入框监听器通过 preventDefault 接管了附件，否则视为未接收
+        return Boolean(pasteEv.defaultPrevented);
       }
     } catch {}
     return false;
@@ -364,7 +780,8 @@ export function createDesktopAnnotatorController({
   }
 
   function releaseStashedUndoAttachments() {
-    for (const list of stashedUndoAttachments.values()) {
+    for (const entry of stashedUndoAttachments.values()) {
+      const list = Array.isArray(entry) ? entry : entry?.list;
       revokeAttachmentList(list);
     }
     stashedUndoAttachments.clear();
@@ -376,16 +793,24 @@ export function createDesktopAnnotatorController({
     for (const id of ids) {
       const list = noteAttachments.get(id);
       if (list && list.length > 0) {
-        stashedUndoAttachments.set(id, list);
+        stashedUndoAttachments.set(id, {
+          convId: noteAttachmentConv.get(id) || store?.getConversationId?.() || null,
+          list,
+        });
         noteAttachments.delete(id);
+        noteAttachmentConv.delete(id);
       }
     }
   }
 
   function restoreStashedUndoAttachments() {
-    for (const [id, list] of stashedUndoAttachments.entries()) {
+    for (const [id, entry] of stashedUndoAttachments.entries()) {
+      const list = Array.isArray(entry) ? entry : entry?.list;
+      const convId = Array.isArray(entry) ? null : entry?.convId || null;
+      if (!list) continue;
       if (!noteAttachments.has(id)) {
         noteAttachments.set(id, list);
+        if (convId) noteAttachmentConv.set(id, convId);
       } else {
         revokeAttachmentList(list);
       }
@@ -395,21 +820,65 @@ export function createDesktopAnnotatorController({
 
   function releaseNoteAttachments(noteId) {
     const list = noteAttachments.get(noteId);
-    if (!list) return;
+    if (!list) {
+      noteAttachmentConv.delete(noteId);
+      return;
+    }
     revokeAttachmentList(list);
     noteAttachments.delete(noteId);
+    noteAttachmentConv.delete(noteId);
   }
 
   function releaseAllAttachments() {
     for (const noteId of Array.from(noteAttachments.keys())) {
       releaseNoteAttachments(noteId);
     }
+    noteAttachmentConv.clear();
     releaseStashedUndoAttachments();
+  }
+
+  function pruneOldConversationAttachments(activeConvId, maxConvs = 16) {
+    const convOrder = [];
+    for (const convId of noteAttachmentConv.values()) {
+      if (!convId || convId === activeConvId) continue;
+      if (!convOrder.includes(convId)) convOrder.push(convId);
+    }
+    while (convOrder.length > maxConvs) {
+      const evictConv = convOrder.shift();
+      for (const [noteId, convId] of Array.from(noteAttachmentConv.entries())) {
+        if (convId === evictConv) releaseNoteAttachments(noteId);
+      }
+    }
+  }
+
+  function getMissingAttachmentNamesForNote(note) {
+    const persisted = Array.isArray(note?.attachmentNames) ? note.attachmentNames : [];
+    if (persisted.length === 0) return [];
+    const liveList = noteAttachments.get(note.id) || [];
+    const liveCounts = new Map();
+    for (const item of liveList) {
+      if (!item?.file) continue;
+      const key = String(item.name || '');
+      liveCounts.set(key, (liveCounts.get(key) || 0) + 1);
+    }
+    const missing = [];
+    for (const rawName of persisted) {
+      const key = String(rawName || '');
+      const rem = liveCounts.get(key) || 0;
+      if (rem > 0) {
+        liveCounts.set(key, rem - 1);
+      } else if (key) {
+        missing.push(key);
+      }
+    }
+    return missing;
   }
 
   function addFilesToNote(noteId, fileList) {
     if (!store || !noteId || !fileList || fileList.length === 0) return 0;
     const list = noteAttachments.get(noteId) || [];
+    const curNote = store.getById?.(noteId);
+    const missingBefore = curNote ? getMissingAttachmentNamesForNote(curNote) : [];
     let added = 0;
     for (const file of Array.from(fileList)) {
       if (!file) continue;
@@ -422,21 +891,22 @@ export function createDesktopAnnotatorController({
         } catch {}
       }
       attSeq += 1;
+      const name = file.name || (isImage ? `image-${attSeq}.png` : `file-${attSeq}`);
       list.push({
         attId: `att-${attSeq}`,
         file,
-        name: file.name || (isImage ? `image-${attSeq}.png` : `file-${attSeq}`),
+        name,
         isImage,
         previewUrl,
       });
+      const missIdx = missingBefore.indexOf(name);
+      if (missIdx >= 0) missingBefore.splice(missIdx, 1);
       added += 1;
     }
     if (added > 0) {
       noteAttachments.set(noteId, list);
-      store.setAttachmentNames?.(
-        noteId,
-        list.map((a) => a.name)
-      );
+      noteAttachmentConv.set(noteId, store.getConversationId());
+      store.setAttachmentNames?.(noteId, [...list.map((a) => a.name), ...missingBefore]);
     }
     return added;
   }
@@ -446,18 +916,34 @@ export function createDesktopAnnotatorController({
     if (!list) return false;
     const idx = list.findIndex((a) => a.attId === attId);
     if (idx < 0) return false;
+    // 先在删除前计算原本就缺失的文件名，避免刚被用户移除的有效附件被误判为“需重传”
+    const curNote = store?.getById?.(noteId);
+    const missingBefore = curNote ? getMissingAttachmentNamesForNote(curNote) : [];
     const [removed] = list.splice(idx, 1);
     if (removed?.previewUrl) {
       try {
         URL.revokeObjectURL(removed.previewUrl);
       } catch {}
     }
-    if (list.length === 0) noteAttachments.delete(noteId);
-    else noteAttachments.set(noteId, list);
-    store?.setAttachmentNames?.(
-      noteId,
-      list.map((a) => a.name)
-    );
+    if (list.length === 0) {
+      noteAttachments.delete(noteId);
+      noteAttachmentConv.delete(noteId);
+    } else {
+      noteAttachments.set(noteId, list);
+    }
+    store?.setAttachmentNames?.(noteId, [...list.map((a) => a.name), ...missingBefore]);
+    return true;
+  }
+
+  function removeMissingAttachmentName(noteId, targetName) {
+    const curNote = store?.getById?.(noteId);
+    if (!curNote) return false;
+    const missing = getMissingAttachmentNamesForNote(curNote);
+    const idx = missing.indexOf(String(targetName || ''));
+    if (idx < 0) return false;
+    missing.splice(idx, 1);
+    const liveList = noteAttachments.get(noteId) || [];
+    store?.setAttachmentNames?.(noteId, [...liveList.map((a) => a.name), ...missing]);
     return true;
   }
 
@@ -635,7 +1121,27 @@ export function createDesktopAnnotatorController({
     }
   }
 
-  function findAnnotatableBlockFromTarget(node) {
+  function findNearestBlockInContainer(container, clientY) {
+    if (!container || !Number.isFinite(clientY)) return null;
+    let bestEl = null;
+    let bestDist = Infinity;
+    for (const el of blockKeyToEl.values()) {
+      if (!el || !el.isConnected || el === container || !container.contains?.(el)) continue;
+      const r = el.getBoundingClientRect?.();
+      if (!r || (r.width === 0 && r.height === 0)) continue;
+      if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
+        return el;
+      }
+      const dist = clientY < r.top ? r.top - clientY : clientY - r.bottom;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestEl = el;
+      }
+    }
+    return bestDist <= 28 ? bestEl : null;
+  }
+
+  function findAnnotatableBlockFromTarget(node, clientX, clientY) {
     if (!node) return null;
     let cur = node.nodeType === 1 ? node : node.parentElement;
     if (!cur || cur.closest?.('[data-ag-zh-ui="1"]')) return null;
@@ -656,7 +1162,9 @@ export function createDesktopAnnotatorController({
       if (probe === container) break;
       probe = probe.parentElement;
     }
-    return elToBlockMeta.has(container) ? container : null;
+    if (elToBlockMeta.has(container)) return container;
+    // 点击落在 AI 回复内的行尾空白、列表缩进区或段间间隙时，按纵向最近距离命中对应段落
+    return findNearestBlockInContainer(container, clientY);
   }
 
   // ========== Apple 蓝外扩呼吸边框 + Light DOM 液态磨砂编辑弹框样式 ==========
@@ -755,8 +1263,8 @@ export function createDesktopAnnotatorController({
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif !important;
         box-sizing: border-box !important;
         display: none;
-        animation: agAnnotPopIn 0.18s cubic-bezier(0.22, 1, 0.36, 1);
-        transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+        animation: agAnnotPopIn 0.09s cubic-bezier(0.22, 1, 0.36, 1);
+        transition: border-color 0.12s ease, box-shadow 0.12s ease !important;
       }
       .ag-annot-pop.is-open {
         display: block !important;
@@ -792,7 +1300,7 @@ export function createDesktopAnnotatorController({
         --ag-p-danger: #f87171;
       }
       @keyframes agAnnotPopIn {
-        from { opacity: 0; transform: translateX(14px) scale(0.99); }
+        from { opacity: 0; transform: translateX(6px) scale(0.995); }
         to { opacity: 1; transform: translateX(0) scale(1); }
       }
       .ag-annot-pop * {
@@ -931,6 +1439,16 @@ export function createDesktopAnnotatorController({
         font-size: 11.5px !important;
         color: var(--ag-p-fg) !important;
       }
+      .ag-annot-att-chip.is-missing {
+        border-color: rgba(217, 119, 6, 0.48) !important;
+        background: rgba(254, 243, 199, 0.72) !important;
+        color: #92400e !important;
+      }
+      [data-ag-annot-dark="1"] .ag-annot-att-chip.is-missing {
+        border-color: rgba(251, 191, 36, 0.42) !important;
+        background: rgba(120, 53, 15, 0.36) !important;
+        color: #fde68a !important;
+      }
       .ag-annot-att-name {
         overflow: hidden !important;
         text-overflow: ellipsis !important;
@@ -1045,6 +1563,267 @@ export function createDesktopAnnotatorController({
       }
       .ag-annot-done-btn:hover { opacity: 0.88 !important; }
       .ag-annot-done-btn:active { transform: scale(0.97) !important; }
+
+      /* 批注面板内置语音录音按钮：录音时呈现与原生一致的红底呼吸脉冲 */
+      .ag-annot-icon-btn.is-recording {
+        background: #ef4444 !important;
+        color: #ffffff !important;
+        opacity: 1 !important;
+        border-color: rgba(239, 68, 68, 0.5) !important;
+        box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22) !important;
+        animation: agAnnotMicPulse 1.35s ease-in-out infinite !important;
+      }
+      .ag-annot-icon-btn.is-recording:hover:not(:disabled) {
+        background: #dc2626 !important;
+        color: #ffffff !important;
+        opacity: 1 !important;
+      }
+      @keyframes agAnnotMicPulse {
+        0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.24); }
+        50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.10); }
+      }
+      .ag-annot-pop-hint.is-recording {
+        color: var(--ag-p-danger) !important;
+        font-weight: 600 !important;
+      }
+
+      /* 批注语音录制及收尾期间：隔离底部主输入框，避免原本空白的主对话框蹦字、露流式底色、100ms 淡出闪烁或被撑高 */
+      [data-ag-annot-voice-mirror="1"],
+      [data-ag-annot-voice-mirror="1"] * {
+        color: transparent !important;
+        -webkit-text-fill-color: transparent !important;
+        background: transparent !important;
+        text-decoration: none !important;
+        caret-color: transparent !important;
+        transition: none !important;
+      }
+      [data-ag-annot-voice-mirror="1"]::selection,
+      [data-ag-annot-voice-mirror="1"] *::selection {
+        background: transparent !important;
+        color: transparent !important;
+      }
+      [data-ag-annot-voice-mirror="1"] {
+        height: var(--ag-annot-voice-lock-h, auto) !important;
+        max-height: var(--ag-annot-voice-lock-h, 300px) !important;
+        overflow: hidden !important;
+      }
+      [data-ag-annot-voice-empty="1"] {
+        height: 40px !important;
+        min-height: 40px !important;
+        max-height: 40px !important;
+        overflow: hidden !important;
+      }
+      [data-ag-annot-voice-wrap="1"] {
+        position: relative !important;
+      }
+      [data-ag-annot-voice-wrap="1"] > p {
+        opacity: 0 !important;
+      }
+      [data-ag-annot-voice-wrap="1"]::after {
+        content: attr(data-ag-annot-voice-placeholder);
+        position: absolute !important;
+        left: 8px !important;
+        right: 8px !important;
+        top: 8px !important;
+        line-height: 24px !important;
+        font-size: 14px !important;
+        color: rgba(110, 118, 132, 0.72) !important;
+        pointer-events: none !important;
+        white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
+        z-index: 2 !important;
+      }
+      [data-ag-annot-voice-wrap="1"][data-ag-annot-voice-has-draft="1"]::after {
+        color: inherit !important;
+        white-space: pre-wrap !important;
+        display: -webkit-box !important;
+        -webkit-line-clamp: 3 !important;
+        -webkit-box-orient: vertical !important;
+      }
+      html[data-ag-annot-dark="1"] [data-ag-annot-voice-wrap="1"]:not([data-ag-annot-voice-has-draft="1"])::after {
+        color: rgba(186, 196, 212, 0.56) !important;
+      }
+
+      /* 发送后批注气泡清爽呈现：无损隐藏原始模板节点，停用/卸载时立即还原 */
+      [data-ag-annot-raw-hidden="1"] {
+        display: none !important;
+      }
+
+      /* 底框为空但已有待发批注时：恢复原生禁用发送按钮的可点视觉反馈，或在空底框右侧补原生风格直发键 */
+      [data-ag-annot-send-ready="1"] {
+        opacity: 1 !important;
+        cursor: pointer !important;
+        pointer-events: auto !important;
+      }
+      .ag-annot-inline-send {
+        appearance: none !important;
+        position: relative !important;
+        border: none !important;
+        width: 28px !important;
+        height: 28px !important;
+        border-radius: 999px !important;
+        margin-left: 4px !important;
+        background: #14181f !important;
+        color: #ffffff !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        cursor: pointer !important;
+        flex-shrink: 0 !important;
+        padding: 0 !important;
+        box-shadow: 0 2px 8px -2px rgba(15, 23, 42, 0.28) !important;
+        transition: transform 0.12s ease, opacity 0.14s ease !important;
+      }
+      .ag-annot-inline-send:hover { opacity: 0.88 !important; }
+      .ag-annot-inline-send:active { transform: scale(0.94) !important; }
+      html[data-ag-annot-dark="1"] .ag-annot-inline-send {
+        background: #f1f5f9 !important;
+        color: #111317 !important;
+      }
+      .ag-annot-inline-send-badge {
+        position: absolute !important;
+        top: -4px !important;
+        right: -4px !important;
+        min-width: 15px !important;
+        height: 15px !important;
+        padding: 0 3.5px !important;
+        border-radius: 999px !important;
+        background: #0a7aff !important;
+        color: #ffffff !important;
+        font-size: 9.5px !important;
+        font-weight: 700 !important;
+        line-height: 15px !important;
+        text-align: center !important;
+        pointer-events: none !important;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22) !important;
+      }
+      html[data-ag-annot-dark="1"] .ag-annot-inline-send-badge {
+        background: #64d2ff !important;
+        color: #0f172a !important;
+      }
+    `;
+  }
+
+  function buildSentBubbleStyles() {
+    return `
+      :host {
+        all: initial;
+        display: block;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      }
+      * { box-sizing: border-box; }
+      .sb-root {
+        --fg: #14181f;
+        --muted: rgba(45, 55, 72, 0.62);
+        --accent: #0a7aff;
+        --accent-soft: rgba(10, 122, 255, 0.08);
+        --accent-border: rgba(10, 122, 255, 0.24);
+        --num-bg: rgba(15, 23, 42, 0.08);
+        --num-fg: #334155;
+        --quote-bg: rgba(15, 23, 42, 0.045);
+        --quote-border: rgba(15, 23, 42, 0.12);
+        --divider: rgba(15, 23, 42, 0.08);
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        color: var(--fg);
+        font-size: 14px;
+        line-height: 1.56;
+      }
+      .sb-root.is-dark {
+        --fg: #f1f5f9;
+        --muted: rgba(214, 222, 235, 0.62);
+        --accent: #64d2ff;
+        --accent-soft: rgba(100, 210, 255, 0.11);
+        --accent-border: rgba(100, 210, 255, 0.28);
+        --num-bg: rgba(255, 255, 255, 0.11);
+        --num-fg: #e2e8f0;
+        --quote-bg: rgba(255, 255, 255, 0.06);
+        --quote-border: rgba(255, 255, 255, 0.14);
+        --divider: rgba(255, 255, 255, 0.10);
+      }
+      .sb-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .sb-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .sb-num {
+        min-width: 19px;
+        height: 19px;
+        padding: 0 5px;
+        margin-top: 2px;
+        border-radius: 999px;
+        background: var(--num-bg);
+        color: var(--num-fg);
+        font-size: 11px;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+      .sb-body {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .sb-comment {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .sb-atts {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .sb-quote {
+        margin-top: 2px;
+        padding: 5px 9px;
+        border-radius: 8px;
+        border-left: 2px solid var(--accent-border);
+        background: var(--quote-bg);
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.48;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .sb-extra {
+        padding-top: 6px;
+        border-top: 1px dashed var(--divider);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .sb-foot {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 1px;
+      }
+      .sb-toggle {
+        appearance: none;
+        border: 1px solid var(--accent-border);
+        background: var(--accent-soft);
+        color: var(--accent);
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        transition: opacity 0.14s ease;
+      }
+      .sb-toggle:hover { opacity: 0.85; }
     `;
   }
 
@@ -1312,6 +2091,16 @@ export function createDesktopAnnotatorController({
         transition: transform 0.12s ease, border-color 0.12s ease, color 0.12s ease;
       }
       .hover-btn.is-open, .sel-btn.is-open { display: inline-flex; }
+      /* 隐形安全桥接区：向左延伸 16px 紧贴段落右缘，上下右各扩 8px，右滑去点「＋ 批注」零断触 */
+      .hover-btn::before {
+        content: "";
+        position: absolute;
+        left: -16px;
+        right: -8px;
+        top: -8px;
+        bottom: -8px;
+        background: transparent;
+      }
       .hover-btn:hover, .sel-btn:hover {
         transform: translateY(-1px);
         border-color: var(--accent-border);
@@ -1681,6 +2470,12 @@ export function createDesktopAnnotatorController({
 
   const ICON_ATTACH_SVG =
     '<svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
+  const ICON_MIC_SVG =
+    '<svg width="15" height="15" viewBox="0 -960 960 960" fill="currentColor"><path d="M409.04-449.04Q380-478.08 380-520V-760q0-41.92 29.04-70.96T480-860t70.96 29.04T580-760v240q0 41.92-29.04 70.96T480-420t-70.96-29.04ZM450-130V-261.85q-99-11.31-164.5-84.92T220-520h60q0 83 58.5 141.5T480-320t141.5-58.5T680-520h60q0 99.61-65.5 173.23T510-261.85V-130H450Zm58.5-361.5Q520-503 520-520V-760q0-17-11.5-28.5T480-800t-28.5 11.5T440-760v240q0 17 11.5 28.5T480-480t28.5-11.5Z"/></svg>';
+  const ICON_STOP_REC_SVG =
+    '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2.4"/></svg>';
+  const ICON_ARROW_UP_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
   const ICON_CLEAR_SVG =
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
   const ICON_UNDO_SVG =
@@ -1714,6 +2509,10 @@ export function createDesktopAnnotatorController({
     for (const host of blockSlots.values()) {
       const sr = host?.shadowRoot?.querySelector('.slot-root');
       if (sr) sr.classList.toggle('is-dark', isDark);
+    }
+    for (const entry of enhancedBubbleViews.values()) {
+      const sb = entry?.hostEl?.shadowRoot?.querySelector('.sb-root');
+      if (sb) sb.classList.toggle('is-dark', isDark);
     }
   }
 
@@ -1762,7 +2561,7 @@ export function createDesktopAnnotatorController({
       hoverBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (hoveredBlockEl) {
+        if (hoveredBlockEl && hoveredBlockEl.isConnected) {
           openBlockEditor(hoveredBlockEl);
         }
       });
@@ -1805,21 +2604,63 @@ export function createDesktopAnnotatorController({
   }
 
   function clearHoveredBlock() {
+    if (hoverLeaveTimer) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
     if (hoveredBlockEl) {
       try {
         hoveredBlockEl.removeAttribute('data-ag-annot-hover');
       } catch {}
       hoveredBlockEl = null;
     }
+    lastHoverBtnRect = null;
     const hoverBtn = overlayShadow?.querySelector('.hover-btn');
     if (hoverBtn) hoverBtn.classList.remove('is-open');
+  }
+
+  function setActiveHoverBlock(blockEl) {
+    if (!blockEl || !blockEl.isConnected) return;
+    if (hoverLeaveTimer) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+    if (hoveredBlockEl && hoveredBlockEl !== blockEl) {
+      try {
+        hoveredBlockEl.removeAttribute('data-ag-annot-hover');
+      } catch {}
+    }
+    hoveredBlockEl = blockEl;
+    hoveredBlockEl.setAttribute('data-ag-annot-hover', '1');
+    positionHoverButtonForBlock(hoveredBlockEl);
+  }
+
+  function isPointInHoverCorridor(x, y) {
+    if (!hoveredBlockEl || !hoveredBlockEl.isConnected || !lastHoverBtnRect) return false;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    const r = hoveredBlockEl.getBoundingClientRect?.();
+    if (!r) return false;
+    if (
+      x >= lastHoverBtnRect.left - 16 &&
+      x <= lastHoverBtnRect.right + 16 &&
+      y >= lastHoverBtnRect.top - 14 &&
+      y <= lastHoverBtnRect.bottom + 14
+    ) {
+      return true;
+    }
+    const corridorLeft = Math.min(r.right - 10, lastHoverBtnRect.left - 10);
+    const corridorRight = Math.max(r.right, lastHoverBtnRect.right) + 18;
+    const corridorTop = Math.min(r.top, lastHoverBtnRect.top) - 12;
+    const corridorBottom = Math.max(r.bottom, lastHoverBtnRect.bottom) + 12;
+    return x >= corridorLeft && x <= corridorRight && y >= corridorTop && y <= corridorBottom;
   }
 
   function scheduleClearHover() {
     if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
     hoverLeaveTimer = setTimeout(() => {
+      hoverLeaveTimer = null;
       if (!hoveringHoverBtn) clearHoveredBlock();
-    }, 180);
+    }, 280);
   }
 
   function findChatPaneElement() {
@@ -1892,22 +2733,41 @@ export function createDesktopAnnotatorController({
     const paneRect = getChatPaneRect();
     if (rect.width < 20 || rect.height < 8 || rect.bottom < 0 || rect.top > window.innerHeight) {
       hoverBtn.classList.remove('is-open');
+      lastHoverBtnRect = null;
       return;
     }
     hoverBtn.textContent = lang === 'zh' ? '＋ 批注' : '+ Note';
     const btnW = lang === 'zh' ? 72 : 68;
     const btnH = 26;
-    // 贴在蓝框右下角外沿，并严格限定在对话区右边界以内，避免被右侧浏览器/预览面板遮挡
-    const maxLeft = Math.max(paneRect.left + 8, paneRect.right - btnW - 8);
-    let left = Math.min(maxLeft, rect.right - btnW + 2);
-    if (left < paneRect.left + 8) left = paneRect.left + 8;
-    let top = rect.bottom + 2;
-    if (top + btnH > window.innerHeight - 10) {
-      top = Math.max(8, rect.bottom - btnH - 2);
+    const rightSpace = paneRect.right - rect.right;
+    let left;
+    let top;
+    if (rightSpace >= btnW + 14) {
+      // 常规/宽屏：放在段落右侧空白旁，与段落齐平，右滑即可随时点中，绝不压在下一段上方
+      left = Math.round(rect.right + 10);
+      if (rect.height <= 96) {
+        top = Math.round(rect.top + (rect.height - btnH) / 2);
+      } else {
+        const visTop = Math.max(paneRect.top + 8, rect.top);
+        const visBot = Math.min(paneRect.bottom - 8, rect.bottom);
+        top = Math.round(visTop + Math.min(24, Math.max(0, (visBot - visTop - btnH) / 2)));
+      }
+    } else {
+      // 窄分屏：右侧留白不足时贴在段落右上角内侧，依然绝不掉到段落底部挡住下一行
+      const maxLeft = Math.max(paneRect.left + 8, paneRect.right - btnW - 8);
+      left = Math.max(paneRect.left + 8, Math.round(Math.min(maxLeft, rect.right - btnW - 4)));
+      top = Math.round(Math.max(paneRect.top + 8, rect.top) + 2);
     }
-    hoverBtn.style.left = `${Math.round(left)}px`;
-    hoverBtn.style.top = `${Math.round(top)}px`;
+    top = Math.max(8, Math.min(window.innerHeight - btnH - 8, top));
+    hoverBtn.style.left = `${left}px`;
+    hoverBtn.style.top = `${top}px`;
     hoverBtn.classList.add('is-open');
+    lastHoverBtnRect = {
+      left,
+      top,
+      right: left + btnW,
+      bottom: top + btnH,
+    };
   }
 
   function hideSelButton() {
@@ -1932,19 +2792,758 @@ export function createDesktopAnnotatorController({
     releaseStashedUndoAttachments();
   }
 
-  function finishCurrentEditing() {
+  function updateEditorVoiceUI() {
+    if (!editorHost || !editingId) return;
+    const isZh = lang === 'zh';
+    const active = Boolean(voiceSession && voiceSession.noteId === editingId && !voiceSession.stopping);
+    const finalizing = Boolean(voiceSession && voiceSession.noteId === editingId && voiceSession.stopping);
+    const voiceBtn = editorHost.querySelector('[data-action="voice-note"]');
+    const hintEl = editorHost.querySelector('.ag-annot-pop-hint');
+    if (voiceBtn) {
+      voiceBtn.classList.toggle('is-recording', active);
+      voiceBtn.innerHTML = active ? ICON_STOP_REC_SVG : ICON_MIC_SVG;
+      voiceBtn.setAttribute(
+        'title',
+        active
+          ? isZh ? '点击停止语音录音' : 'Stop voice recording'
+          : isZh ? '语音输入（复用原生录音）' : 'Voice input (native dictation)'
+      );
+      voiceBtn.setAttribute(
+        'aria-label',
+        active
+          ? isZh ? '停止语音录音' : 'Stop voice recording'
+          : isZh ? '批注语音输入' : 'Voice input for annotation'
+      );
+    }
+    if (hintEl) {
+      hintEl.classList.toggle('is-recording', active);
+      hintEl.textContent = active
+        ? isZh ? '正在录音…' : 'Recording…'
+        : finalizing
+          ? isZh ? '同步尾字…' : 'Finishing…'
+          : isZh ? '自动保存' : 'Auto-saved';
+    }
+  }
+
+  function isVoiceSessionInOriginContext(sess) {
+    if (!sess) return false;
+    const curConvId = extractConversationId();
+    if (sess.convId && (curConvId !== sess.convId || store?.getConversationId?.() !== sess.convId)) {
+      return false;
+    }
+    if (sess.mode === 'native') {
+      if (!sess.mainInput || !sess.mainInput.isConnected) return false;
+      if (findComposerEditableInput() !== sess.mainInput) return false;
+    }
+    return true;
+  }
+
+  function isVoiceBaselineValidForContext(baseline, mainInput) {
+    if (!baseline) return false;
+    const curConvId = extractConversationId();
+    if (baseline.convId && (curConvId !== baseline.convId || store?.getConversationId?.() !== baseline.convId)) {
+      return false;
+    }
+    if (baseline.mainInput && mainInput && baseline.mainInput !== mainInput) {
+      return false;
+    }
+    return true;
+  }
+
+  function applyVoiceTextToNote(noteId, spokenText, { recordUndo = false, sessionRef = voiceSession } = {}) {
+    if (!store || !sessionRef || sessionRef.noteId !== noteId) return false;
+    if (sessionRef.convId && (store.getConversationId() !== sessionRef.convId || extractConversationId() !== sessionRef.convId)) {
+      return false;
+    }
+    if (!store.getById(noteId)) return false;
+    const nextVal = joinNoteVoiceParts(sessionRef.taPrefix, spokenText, sessionRef.taSuffix);
+    if (nextVal === sessionRef.lastAppliedVal) return false;
+    sessionRef.lastAppliedVal = nextVal;
+    store.updateComment(noteId, nextVal, { recordUndo });
+    if (editorHost && editorRenderedId === noteId) {
+      const ta = editorHost.querySelector('.ag-annot-pop-ta');
+      if (ta && ta.value !== nextVal) {
+        ta.value = nextVal;
+        try {
+          const curH = ta.clientHeight || 96;
+          const scrollH = ta.scrollHeight || 96;
+          if (scrollH > curH + 2) {
+            ta.style.setProperty('height', `${Math.min(200, scrollH)}px`, 'important');
+            ensurePopoverInViewport();
+          }
+          const caret = nextVal.length - sessionRef.taSuffix.length;
+          ta.setSelectionRange?.(caret, caret);
+          ta.scrollTop = ta.scrollHeight;
+        } catch {}
+      }
+      const clearBtn = editorHost.querySelector('[data-action="clear-note"]');
+      const undoBtn = editorHost.querySelector('[data-action="undo-note"]');
+      const deleteBtn = editorHost.querySelector('[data-action="delete-note"]');
+      const curNote = store.getById(noteId);
+      const hasContent =
+        nextVal.trim().length > 0 ||
+        (Array.isArray(curNote?.attachmentNames) && curNote.attachmentNames.length > 0);
+      if (clearBtn) clearBtn.disabled = nextVal.length === 0;
+      if (undoBtn) undoBtn.disabled = !store.canUndoComment(noteId);
+      if (deleteBtn) deleteBtn.disabled = !hasContent;
+    } else {
+      // 用户已点「完成」关掉弹窗，晚到的收尾文字同步补进段落下方批注微条
+      renderInlineSlots();
+    }
+    renderDock();
+    return true;
+  }
+
+  function clearPostVoiceGuard() {
+    if (!postVoiceGuard) return;
+    if (postVoiceGuard.timer) {
+      clearTimeout(postVoiceGuard.timer);
+    }
+    if (postVoiceGuard.pollTimer) {
+      clearInterval(postVoiceGuard.pollTimer);
+    }
+    if (typeof postVoiceGuard.unsubLexical === 'function') {
+      try {
+        postVoiceGuard.unsubLexical();
+      } catch {}
+    }
+    postVoiceGuard = null;
+  }
+
+  function armPostVoiceGuard(sess) {
+    clearPostVoiceGuard();
+    if (!mounted || !enabled || !sess || sess.mode !== 'native') return;
+    if (!isVoiceSessionInOriginContext(sess)) return;
+    const guard = {
+      mode: 'native',
+      convId: sess.convId || store?.getConversationId?.() || null,
+      mainInput: sess.mainInput || null,
+      noteId: sess.noteId,
+      origMainDraft: sess.origMainDraft,
+      origEditorState: sess.origEditorState,
+      taPrefix: sess.taPrefix,
+      taSuffix: sess.taSuffix,
+      lastAppliedVal: sess.lastAppliedVal,
+      recordedUndo: sess.recordedUndo,
+      lastDictatedText: sess.lastDictatedText || '',
+      timer: null,
+      pollTimer: null,
+      unsubLexical: null,
+    };
+    const sweepLateText = ({ fromAudioSync = false, deferRestore = false } = {}) => {
+      if (postVoiceGuard !== guard || !mounted || !enabled || voiceSession) {
+        clearPostVoiceGuard();
+        return;
+      }
+      if (!isVoiceSessionInOriginContext(guard)) {
+        clearPostVoiceGuard();
+        return;
+      }
+      const mainInput = guard.mainInput;
+      const curMain = readComposerDraftText(mainInput);
+      const baseTarget = String(guard.origMainDraft || '').trim();
+      if (curMain === baseTarget) return;
+      const lateDelta = extractVoiceDelta(guard.origMainDraft, curMain);
+      if (lateDelta) {
+        guard.lastDictatedText = lateDelta;
+        if (lastCleanVoiceBaseline && isVoiceBaselineValidForContext(lastCleanVoiceBaseline, mainInput)) {
+          lastCleanVoiceBaseline.lastDictatedText = lateDelta;
+          lastCleanVoiceBaseline.restoredAt = Date.now();
+        }
+        applyVoiceTextToNote(guard.noteId, lateDelta, {
+          recordUndo: !guard.recordedUndo,
+          sessionRef: guard,
+        });
+        guard.recordedUndo = true;
+      }
+      if (deferRestore) {
+        scheduleSafeLexicalRestore(mainInput, guard.origMainDraft, guard.origEditorState, {
+          refocusPopover: Boolean(fromAudioSync),
+        });
+      } else {
+        restoreMainComposerDraft(mainInput, guard.origMainDraft, guard.origEditorState);
+      }
+    };
+
+    const initInput = guard.mainInput;
+    if (initInput?.__lexicalEditor?.registerUpdateListener) {
+      try {
+        guard.unsubLexical = initInput.__lexicalEditor.registerUpdateListener((payload) => {
+          if (postVoiceGuard !== guard) return;
+          const tags = payload?.tags;
+          if (tags && typeof tags.has === 'function') {
+            if (tags.has('skip-dom-selection')) return;
+            if (tags.has('audio-streaming-sync')) {
+              // 原生流式语音晚到回写（含 endAudioSession 收尾重算标点/尾字）：在微任务里离散原子恢复底框并把光标还给批注窗
+              sweepLateText({ fromAudioSync: true, deferRestore: true });
+              return;
+            }
+          }
+          // 绝不因 document.activeElement === mainInput 而自杀（Lexical dHb.select 会把焦点程序化拉进底框）；
+          // 只有真实的用户点击/按键/输入事件（onDocPointerDown / onDocKeyDown / onDocMainUserInput）才解除守卫
+          sweepLateText({ fromAudioSync: false, deferRestore: true });
+        });
+      } catch {}
+    }
+    guard.pollTimer = setInterval(() => sweepLateText({ fromAudioSync: false, deferRestore: false }), 160);
+    guard.timer = setTimeout(() => {
+      if (postVoiceGuard === guard) {
+        sweepLateText({ fromAudioSync: false, deferRestore: false });
+        clearPostVoiceGuard();
+      }
+    }, 8000);
+    postVoiceGuard = guard;
+  }
+
+  function stopVoiceInput({ immediate = false, restoreFocus = false, keepEditorDetached = false, skipRestoreDraft = false } = {}) {
+    const sess = voiceSession;
+    if (!sess) return;
+    if (sess.pollTimer) {
+      clearInterval(sess.pollTimer);
+      sess.pollTimer = null;
+    }
+    if (sess.finalizeTimer) {
+      clearTimeout(sess.finalizeTimer);
+      sess.finalizeTimer = null;
+    }
+    if (sess.finalizeInterval) {
+      clearInterval(sess.finalizeInterval);
+      sess.finalizeInterval = null;
+    }
+
+    const syncLatestNativeDelta = () => {
+      if (!isVoiceSessionInOriginContext(sess)) return false;
+      const mainInput = sess.mainInput;
+      const curMain = readComposerDraftText(mainInput);
+      const delta = extractVoiceDelta(sess.origMainDraft, curMain);
+      if (delta) {
+        sess.lastDictatedText = delta;
+        const changed = applyVoiceTextToNote(sess.noteId, delta, {
+          recordUndo: !sess.recordedUndo,
+          sessionRef: sess,
+        });
+        sess.recordedUndo = true;
+        if (changed) {
+          sess.lastTextChangeAt = Date.now();
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const finalizeClose = () => {
+      if (sess.finalizeTimer) {
+        clearTimeout(sess.finalizeTimer);
+        sess.finalizeTimer = null;
+      }
+      if (sess.finalizeInterval) {
+        clearInterval(sess.finalizeInterval);
+        sess.finalizeInterval = null;
+      }
+      if (typeof sess.unsubLexical === 'function') {
+        try {
+          sess.unsubLexical();
+        } catch {}
+        sess.unsubLexical = null;
+      }
+      if (sess.waitStartTimer) {
+        clearTimeout(sess.waitStartTimer);
+        sess.waitStartTimer = null;
+      }
+      const inOriginContext = isVoiceSessionInOriginContext(sess);
+      if (sess.mode === 'native') {
+        if (inOriginContext) {
+          syncLatestNativeDelta();
+          lastCleanVoiceBaseline = {
+            convId: sess.convId || store?.getConversationId?.() || null,
+            mainInput: sess.mainInput || null,
+            origMainDraft: sess.origMainDraft,
+            origEditorState: sess.origEditorState,
+            lastDictatedText: sess.lastDictatedText || '',
+            restoredAt: Date.now(),
+          };
+          if (!skipRestoreDraft) {
+            restoreMainComposerDraft(sess.mainInput, sess.origMainDraft, sess.origEditorState);
+          }
+          if (immediate || skipRestoreDraft) {
+            clearMainComposerVoiceMask();
+          } else {
+            scheduleReleaseVoiceMaskAfterRestore(sess.mainInput, sess.origMainDraft);
+          }
+        } else {
+          // 会话或编辑器已切换：绝不读取新会话草稿，也绝不把旧会话草稿覆盖到新编辑器
+          clearMainComposerVoiceMask();
+        }
+      }
+      if (voiceSession === sess) {
+        voiceSession = null;
+      }
+      if (
+        editingId !== sess.noteId &&
+        store &&
+        (!sess.convId || store.getConversationId() === sess.convId)
+      ) {
+        store.finalizeEdit(sess.noteId);
+        renderInlineSlots();
+      }
+      updateEditorVoiceUI();
+      renderDock();
+      if (sess.mode === 'native' && inOriginContext && !immediate && mounted && enabled) {
+        armPostVoiceGuard(sess);
+      }
+      if (inOriginContext && restoreFocus && !keepEditorDetached && editorHost && editorRenderedId === sess.noteId) {
+        const ta = editorHost.querySelector('.ag-annot-pop-ta');
+        ta?.focus?.();
+      }
+    };
+
+    if (sess.mode === 'speech') {
+      voiceSession = null;
+      try {
+        sess.recognition?.stop?.();
+      } catch {}
+      updateEditorVoiceUI();
+      if (restoreFocus && !keepEditorDetached && editorHost && editorRenderedId === sess.noteId) {
+        editorHost.querySelector('.ag-annot-pop-ta')?.focus?.();
+      }
+      return;
+    }
+
+    // Native voice bridge stop
+    if (immediate) {
+      // 立即中止（如直接点发送、删除批注、切换会话、或秒切到下一条开始新录音）：
+      // 仅在仍处原会话与原编辑器时同步现有文字；再用原生 cancelRecording 干净中断残留流式尾包
+      const inOriginContext = isVoiceSessionInOriginContext(sess);
+      if (inOriginContext) {
+        syncLatestNativeDelta();
+      }
+      const boundBtn = sess.nativeBtn?.isConnected ? sess.nativeBtn : inOriginContext ? findNativeVoiceButton() : null;
+      const actions = getNativeVoiceActions(boundBtn);
+      if (
+        actions.cancelRecording &&
+        ((actions.audioPhase && actions.audioPhase !== 'idle') || (inOriginContext && sess.nativeStartedByUs))
+      ) {
+        sess.nativeClickStopSent = true;
+        try {
+          actions.cancelRecording();
+        } catch {}
+      } else if (!sess.nativeClickStopSent && boundBtn) {
+        sess.nativeClickStopSent = true;
+        if (isNativeVoiceRecording(boundBtn) || (inOriginContext && sess.nativeStartedByUs)) {
+          try {
+            boundBtn.click();
+          } catch {}
+        }
+      }
+      finalizeClose();
+      return;
+    }
+
+    if (!sess.nativeClickStopSent) {
+      sess.nativeClickStopSent = true;
+      const inOriginContext = isVoiceSessionInOriginContext(sess);
+      const nativeBtn = sess.nativeBtn?.isConnected ? sess.nativeBtn : inOriginContext ? findNativeVoiceButton() : null;
+      const actions = getNativeVoiceActions(nativeBtn);
+      if (nativeBtn && (isNativeVoiceRecording(nativeBtn) || (inOriginContext && sess.nativeStartedByUs))) {
+        try {
+          nativeBtn.click();
+        } catch {}
+      } else if (actions.stopRecording && (actions.audioPhase === 'recording' || (inOriginContext && sess.nativeStartedByUs))) {
+        try {
+          actions.stopRecording();
+        } catch {}
+      }
+    }
+
+    // 等待 Antigravity 原生 audioPhase（从麦克风按钮或常驻 .agy-composer-footer 读取）完整走完 finalizing -> idle，
+    // 接住 runAfterStopTail(500ms) + endAudioSession 最终重算标点与尾字后再原子清空底部主框并撤掉视觉遮罩
+    sess.stopping = true;
+    sess.stopRequestedAt = Date.now();
+    sess.idleSinceAt = 0;
+    sess.sawFiberPhase = Boolean(getNativeAudioPhase(findNativeVoiceButton()));
+    updateEditorVoiceUI();
+
+    const checkFinalized = () => {
+      if (voiceSession !== sess) return;
+      if (!isVoiceSessionInOriginContext(sess)) {
+        stopVoiceInput({ immediate: true, keepEditorDetached: true, skipRestoreDraft: true });
+        return;
+      }
+      syncLatestNativeDelta();
+      const now = Date.now();
+      const elapsed = now - sess.stopRequestedAt;
+      const sinceLastChange = now - (sess.lastTextChangeAt || sess.stopRequestedAt);
+      const nativeBtn = findNativeVoiceButton();
+      const phase = getNativeAudioPhase(nativeBtn);
+
+      if (phase) {
+        sess.sawFiberPhase = true;
+        if (phase === 'idle') {
+          if (!sess.idleSinceAt) sess.idleSinceAt = now;
+          // 回到 idle 后保留 240ms 静默窗接住 React useEffect 最后一帧 audio-streaming-sync，极晚到达的回写交给 8 秒守卫
+          if (now - sess.idleSinceAt >= 240 && sinceLastChange >= 220) {
+            finalizeClose();
+            return;
+          }
+        } else {
+          sess.idleSinceAt = 0;
+        }
+        if (elapsed >= 8000) {
+          finalizeClose();
+        }
+        return;
+      }
+
+      // 若之前曾观测到 Fiber audioPhase、现在短暂读不到（例如切换渲染帧），不要立刻在 320ms 误判结束
+      if (sess.sawFiberPhase) {
+        if (elapsed >= 8000) finalizeClose();
+        return;
+      }
+
+      // 完全无 React Fiber audioPhase 时（如测试环境/界面改版）：等 320ms 静默窗，最长 1800ms
+      if ((elapsed >= 320 && sinceLastChange >= 260) || elapsed >= 1800) {
+        finalizeClose();
+      }
+    };
+
+    sess.finalizeInterval = setInterval(checkFinalized, 80);
+    sess.finalizeTimer = setTimeout(() => {
+      if (voiceSession === sess) finalizeClose();
+    }, 8200);
+  }
+
+  function startVoiceInput(noteId) {
+    if (!enabled || !store || !noteId) return false;
+    clearPostVoiceGuard();
+
+    // 若前一条语音还在运行或刚进入收尾，先把它的真实干净底框基准继承下来，
+    // 彻底杜绝 Lexical setEditorState 异步刷新前或云端迟到回写把上一条的语音文字误当成“原草稿”导致第 2/3 条露字！
+    const currentConvId = store.getConversationId();
+    let inheritedBaseline = null;
+    if (voiceSession) {
+      const sameActiveNote = voiceSession.noteId === noteId && !voiceSession.stopping;
+      if (sameActiveNote) {
+        stopVoiceInput({ restoreFocus: true });
+        return true;
+      }
+      if (voiceSession.mode === 'native' && isVoiceSessionInOriginContext(voiceSession)) {
+        inheritedBaseline = {
+          convId: voiceSession.convId || currentConvId,
+          mainInput: voiceSession.mainInput || null,
+          origMainDraft: voiceSession.origMainDraft,
+          origEditorState: voiceSession.origEditorState,
+        };
+      }
+      stopVoiceInput({ immediate: true });
+    } else if (lastCleanVoiceBaseline) {
+      // 用户在结束上一条语音后并未主动点击/输入过底部主框：
+      // 仅在同一会话、同一编辑器下复用干净基准
+      const mainNow = findComposerEditableInput();
+      if (isVoiceBaselineValidForContext(lastCleanVoiceBaseline, mainNow)) {
+        const curMainNow = readComposerDraftText(mainNow);
+        const ageMs = Date.now() - (lastCleanVoiceBaseline.restoredAt || 0);
+        const hasKnownResidue = isVoiceResidueMatch(
+          curMainNow,
+          lastCleanVoiceBaseline.origMainDraft,
+          lastCleanVoiceBaseline.lastDictatedText
+        );
+        if (ageMs < 30000 || !curMainNow || hasKnownResidue) {
+          inheritedBaseline = {
+            convId: lastCleanVoiceBaseline.convId || currentConvId,
+            mainInput: lastCleanVoiceBaseline.mainInput || mainNow,
+            origMainDraft: lastCleanVoiceBaseline.origMainDraft,
+            origEditorState: lastCleanVoiceBaseline.origEditorState,
+          };
+        }
+      }
+    }
+
+    const note = store.getById(noteId);
+    if (!note) return false;
+    const ta = editorHost && editorRenderedId === noteId ? editorHost.querySelector('.ag-annot-pop-ta') : null;
+    const curVal = ta ? String(ta.value ?? '') : String(note.comment ?? '');
+    const selStart =
+      ta && typeof ta.selectionStart === 'number' ? Math.max(0, Math.min(curVal.length, ta.selectionStart)) : curVal.length;
+    const selEnd =
+      ta && typeof ta.selectionEnd === 'number' ? Math.max(selStart, Math.min(curVal.length, ta.selectionEnd)) : selStart;
+    const taPrefix = curVal.slice(0, selStart);
+    const taSuffix = curVal.slice(selEnd);
+
+    // 优先方案：直接复用 Antigravity 原生底栏流式语音录音（零额外费用、同款识别准确率，同时全程隐藏底部主框文字并在结束时原子恢复）
+    const nativeBtn = findNativeVoiceButton();
+    const mainInput = findComposerEditableInput();
+    if (nativeBtn && !nativeBtn.disabled && mainInput) {
+      let origMainDraft = readComposerDraftText(mainInput);
+      let origEditorState = null;
+      try {
+        origEditorState = mainInput.__lexicalEditor?.getEditorState?.() || null;
+      } catch {}
+
+      if (inheritedBaseline) {
+        origMainDraft = inheritedBaseline.origMainDraft;
+        if (inheritedBaseline.origEditorState) {
+          origEditorState = inheritedBaseline.origEditorState;
+        }
+        // 仅在底框当前确实还有未刷完残字时才主动归位，避免空底框多排一次无谓的异步 setEditorState 冲掉后续输入
+        if (readComposerDraftText(mainInput) !== String(origMainDraft || '').trim()) {
+          restoreMainComposerDraft(mainInput, origMainDraft, origEditorState);
+        }
+      }
+
+      const initPhase = getNativeAudioPhase(nativeBtn);
+      const alreadyRecording = initPhase ? initPhase === 'recording' : isNativeVoiceRecording(nativeBtn);
+      const needWaitIdleBeforeStart = Boolean(initPhase && initPhase !== 'idle' && initPhase !== 'recording');
+      const sess = {
+        mode: 'native',
+        convId: currentConvId,
+        mainInput,
+        nativeBtn,
+        noteId,
+        origMainDraft,
+        origEditorState,
+        taPrefix,
+        taSuffix,
+        lastAppliedVal: curVal,
+        lastDictatedText: '',
+        recordedUndo: false,
+        nativeStartedByUs: !alreadyRecording,
+        nativeSeenRecording: alreadyRecording,
+        nativeClickStopSent: false,
+        stopping: false,
+        startedAt: Date.now(),
+        lastTextChangeAt: Date.now(),
+        stopRequestedAt: 0,
+        idleSinceAt: 0,
+        pollTimer: null,
+        finalizeTimer: null,
+        finalizeInterval: null,
+        waitStartTimer: null,
+        unsubLexical: null,
+      };
+      voiceSession = sess;
+      applyMainComposerVoiceMask(mainInput, origMainDraft);
+
+      const syncFromMainComposer = () => {
+        if (voiceSession !== sess) return;
+        if (!isVoiceSessionInOriginContext(sess)) {
+          stopVoiceInput({ immediate: true, keepEditorDetached: true, skipRestoreDraft: true });
+          return;
+        }
+        // 仍在等待上一条 finalizing 结束前，绝不把上一条残留文字错同步到新批注里
+        if (sess.waitStartTimer) return;
+        const curMain = readComposerDraftText(sess.mainInput);
+        const delta = extractVoiceDelta(sess.origMainDraft, curMain);
+        if (delta) {
+          sess.lastDictatedText = delta;
+          const changed = applyVoiceTextToNote(noteId, delta, {
+            recordUndo: !sess.recordedUndo,
+            sessionRef: sess,
+          });
+          sess.recordedUndo = true;
+          if (changed) {
+            sess.lastTextChangeAt = Date.now();
+          }
+        }
+      };
+
+      if (mainInput.__lexicalEditor?.registerUpdateListener) {
+        try {
+          sess.unsubLexical = mainInput.__lexicalEditor.registerUpdateListener(() => {
+            if (voiceSession === sess) syncFromMainComposer();
+          });
+        } catch {}
+      }
+
+      const triggerNativeStart = () => {
+        if (voiceSession !== sess || sess.stopping) return;
+        if (!isVoiceSessionInOriginContext(sess)) {
+          stopVoiceInput({ immediate: true, keepEditorDetached: true, skipRestoreDraft: true });
+          return;
+        }
+        const btnNow = sess.nativeBtn?.isConnected ? sess.nativeBtn : findNativeVoiceButton();
+        sess.nativeBtn = btnNow || sess.nativeBtn;
+        restoreMainComposerDraft(sess.mainInput, sess.origMainDraft, sess.origEditorState);
+        if (btnNow && !isNativeVoiceRecording(btnNow)) {
+          try {
+            btnNow.click();
+          } catch {
+            stopVoiceInput({ immediate: true });
+            return;
+          }
+        }
+        sess.startedAt = Date.now();
+        if (ta) {
+          const refocusNote = () => {
+            if (voiceSession === sess && editingId === noteId && editorHost?.contains?.(ta)) {
+              try {
+                ta.focus();
+              } catch {}
+            }
+          };
+          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(refocusNote);
+          else setTimeout(refocusNote, 16);
+        }
+      };
+
+      if (!alreadyRecording) {
+        if (needWaitIdleBeforeStart) {
+          // 上一条原生录音刚进入 finalizing，等它回到 idle 后再启动新一轮录音（最多等 650ms）
+          const waitStartSince = Date.now();
+          const waitForIdle = () => {
+            sess.waitStartTimer = null;
+            if (voiceSession !== sess || sess.stopping) return;
+            const curPhase = getNativeAudioPhase(findNativeVoiceButton());
+            if (!curPhase || curPhase === 'idle' || Date.now() - waitStartSince >= 650) {
+              triggerNativeStart();
+              return;
+            }
+            sess.waitStartTimer = setTimeout(waitForIdle, 60);
+          };
+          sess.waitStartTimer = setTimeout(waitForIdle, 60);
+        } else {
+          try {
+            nativeBtn.click();
+          } catch {
+            if (typeof sess.unsubLexical === 'function') {
+              try {
+                sess.unsubLexical();
+              } catch {}
+            }
+            clearMainComposerVoiceMask();
+            voiceSession = null;
+            updateEditorVoiceUI();
+            return false;
+          }
+        }
+      }
+      updateEditorVoiceUI();
+      renderDock();
+
+      // 防止原生录音按钮点击时把光标抢回底部主框
+      if (ta && !needWaitIdleBeforeStart) {
+        const refocusNote = () => {
+          if (voiceSession === sess && editingId === noteId && editorHost?.contains?.(ta)) {
+            try {
+              ta.focus();
+            } catch {}
+          }
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(refocusNote);
+        else setTimeout(refocusNote, 16);
+      }
+
+      sess.pollTimer = setInterval(() => {
+        if (voiceSession !== sess || !mounted || !enabled) {
+          stopVoiceInput({ immediate: true });
+          return;
+        }
+        if (!isVoiceSessionInOriginContext(sess)) {
+          stopVoiceInput({ immediate: true, keepEditorDetached: true, skipRestoreDraft: true });
+          return;
+        }
+        if (sess.waitStartTimer) return;
+        if (editingId !== noteId) {
+          stopVoiceInput({ immediate: false, keepEditorDetached: true });
+          return;
+        }
+        syncFromMainComposer();
+        const curBtn = findNativeVoiceButton();
+        const phase = getNativeAudioPhase(curBtn);
+        const recNow = phase ? phase === 'recording' : isNativeVoiceRecording(curBtn);
+        if (recNow) {
+          sess.nativeSeenRecording = true;
+        } else if (sess.nativeSeenRecording && !sess.stopping && Date.now() - sess.startedAt > 500) {
+          // 用户在原生底栏手动停掉了录音，或原生流式录音已自动进入收尾/结束
+          sess.nativeClickStopSent = true;
+          stopVoiceInput({ restoreFocus: true });
+        }
+      }, 100);
+      return true;
+    }
+
+    // 平滑降级：当原生底栏录音按钮不可用时使用内置 Web SpeechRecognition
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (typeof SpeechRec === 'function') {
+      try {
+        const rec = new SpeechRec();
+        rec.lang = lang === 'zh' ? 'zh-CN' : 'en-US';
+        rec.continuous = true;
+        rec.interimResults = true;
+        const sess = {
+          mode: 'speech',
+          convId: currentConvId,
+          noteId,
+          taPrefix,
+          taSuffix,
+          lastAppliedVal: curVal,
+          recordedUndo: false,
+          recognition: rec,
+          finalText: '',
+        };
+        voiceSession = sess;
+        rec.onresult = (ev) => {
+          if (voiceSession !== sess) return;
+          let finalPart = '';
+          let interimPart = '';
+          const results = ev?.results || [];
+          for (let i = 0; i < results.length; i += 1) {
+            const piece = String(results[i]?.[0]?.transcript || '');
+            if (results[i]?.isFinal) finalPart += piece;
+            else interimPart += piece;
+          }
+          sess.finalText = finalPart;
+          const combined = `${finalPart}${interimPart}`.trim();
+          if (combined) {
+            applyVoiceTextToNote(noteId, combined, { recordUndo: !sess.recordedUndo });
+            sess.recordedUndo = true;
+          }
+        };
+        rec.onerror = () => {
+          if (voiceSession === sess) {
+            voiceSession = null;
+            updateEditorVoiceUI();
+          }
+        };
+        rec.onend = () => {
+          if (voiceSession === sess) {
+            voiceSession = null;
+            updateEditorVoiceUI();
+          }
+        };
+        rec.start();
+        updateEditorVoiceUI();
+        return true;
+      } catch {}
+    }
+
+    showToast(lang === 'zh' ? '当前窗口暂不支持语音录音' : 'Voice input unavailable in this window');
+    return false;
+  }
+
+  function finishCurrentEditing({ keepPaneReserve = false, immediateStopVoice = false } = {}) {
+    pendingBlockClickDown = null;
+    if (voiceSession && (!voiceSession.stopping || immediateStopVoice)) {
+      stopVoiceInput({ immediate: Boolean(immediateStopVoice), keepEditorDetached: true });
+    }
     if (!editingId || !store) return;
     const prevId = editingId;
+    const waitingTailForThisNote = Boolean(
+      voiceSession && voiceSession.noteId === prevId && voiceSession.stopping
+    );
     editingId = null;
     editorRenderedId = null;
     editorAnchorBlockKey = null;
     clearEditUndoTimer(prevId);
-    store.finalizeEdit(prevId);
+    if (!waitingTailForThisNote) {
+      store.finalizeEdit(prevId);
+    }
     if (editorHost) {
       editorHost.classList.remove('is-open');
       editorHost.innerHTML = '';
     }
-    clearPaneReserve();
+    if (!keepPaneReserve) {
+      clearPaneReserve();
+    }
     clearActiveBlockHighlight();
     positionDockAboveComposer();
   }
@@ -2000,8 +3599,10 @@ export function createDesktopAnnotatorController({
 
   function renderAttachmentListHtml(noteId, isZh) {
     const list = noteAttachments.get(noteId) || [];
-    if (list.length === 0) return '';
-    return list
+    const curNote = store?.getById?.(noteId);
+    const missingNames = curNote ? getMissingAttachmentNamesForNote(curNote) : [];
+    if (list.length === 0 && missingNames.length === 0) return '';
+    const liveHtml = list
       .map((item) => {
         if (item.isImage && item.previewUrl) {
           return `
@@ -2019,6 +3620,17 @@ export function createDesktopAnnotatorController({
         `;
       })
       .join('');
+    const missingHtml = missingNames
+      .map(
+        (name) => `
+          <div class="ag-annot-att-chip is-missing" title="${escapeHtml(isZh ? `${name}（文件已失效，请重新添加或移除）` : `${name} (missing, re-attach or remove)`)}">
+            <span class="ag-annot-att-name">⚠️ ${escapeHtml(name)}${isZh ? '（需重传）' : ' (re-attach)'}</span>
+            <button type="button" class="ag-annot-att-del" data-action="remove-missing-att" data-att-name="${escapeHtml(name)}" title="${isZh ? '移除失效附件' : 'Remove missing attachment'}">✕</button>
+          </div>
+        `
+      )
+      .join('');
+    return `${liveHtml}${missingHtml}`;
   }
 
   function ensurePopoverInViewport() {
@@ -2037,19 +3649,31 @@ export function createDesktopAnnotatorController({
     const attContainer = editorHost.querySelector('.ag-annot-att-list');
     if (!attContainer) return;
     attContainer.innerHTML = renderAttachmentListHtml(noteId, isZh);
+    const syncAfterRemove = () => {
+      refreshEditorAttachmentsUI(noteId);
+      const deleteBtn = editorHost.querySelector('[data-action="delete-note"]');
+      const curNote = store?.getById?.(noteId);
+      const hasContent =
+        Boolean(curNote?.comment?.trim()) ||
+        (Array.isArray(curNote?.attachmentNames) && curNote.attachmentNames.length > 0);
+      if (deleteBtn) deleteBtn.disabled = !hasContent;
+      renderDock();
+    };
     attContainer.querySelectorAll('[data-action="remove-att"]').forEach((btn) => {
       btn.addEventListener('mousedown', (e) => e.preventDefault());
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (removeAttachmentFromNote(noteId, btn.getAttribute('data-att-id'))) {
-          refreshEditorAttachmentsUI(noteId);
-          const deleteBtn = editorHost.querySelector('[data-action="delete-note"]');
-          const curNote = store?.getById?.(noteId);
-          const hasContent =
-            Boolean(curNote?.comment?.trim()) ||
-            (Array.isArray(curNote?.attachmentNames) && curNote.attachmentNames.length > 0);
-          if (deleteBtn) deleteBtn.disabled = !hasContent;
-          renderDock();
+          syncAfterRemove();
+        }
+      });
+    });
+    attContainer.querySelectorAll('[data-action="remove-missing-att"]').forEach((btn) => {
+      btn.addEventListener('mousedown', (e) => e.preventDefault());
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (removeMissingAttachmentName(noteId, btn.getAttribute('data-att-name'))) {
+          syncAfterRemove();
         }
       });
     });
@@ -2067,9 +3691,9 @@ export function createDesktopAnnotatorController({
     const eff = getEffectiveNoteMode(note);
     const quotedCls = eff !== 'none' ? ' is-quoted' : '';
     return `
-      <select class="${className}${quotedCls}" data-ag-zh-ui="1" data-action="note-quote-mode" data-note-id="${escapeHtml(note.id)}" title="${isZh ? '单独设置这条批注的发送方式（默认仅发批注）' : 'Per-note send format'}">
-        <option value="none"${eff === 'none' ? ' selected' : ''}>${isZh ? '仅发批注' : 'Note only'}</option>
+      <select class="${className}${quotedCls}" data-ag-zh-ui="1" data-action="note-quote-mode" data-note-id="${escapeHtml(note.id)}" title="${isZh ? '单独设置这条批注的发送方式（默认精简定位）' : 'Per-note send format (Short anchor by default)'}">
         <option value="anchor"${eff === 'anchor' ? ' selected' : ''}>${isZh ? '精简定位' : 'Short anchor'}</option>
+        <option value="none"${eff === 'none' ? ' selected' : ''}>${isZh ? '仅发批注' : 'Note only'}</option>
         <option value="full"${eff === 'full' ? ' selected' : ''}>${isZh ? '完整原文' : 'Full quote'}</option>
       </select>
     `;
@@ -2140,6 +3764,7 @@ export function createDesktopAnnotatorController({
       <div class="ag-annot-pop-foot">
         <div class="ag-annot-pop-foot-left">
           <button type="button" class="ag-annot-icon-btn" data-action="pick-files" title="${isZh ? '上传图片或文件（也支持直接粘贴/拖拽）' : 'Attach images or files'}">${ICON_ATTACH_SVG}</button>
+          <button type="button" class="ag-annot-icon-btn" data-action="voice-note" title="${isZh ? '语音输入（复用原生录音）' : 'Voice input (native dictation)'}" aria-label="${isZh ? '批注语音输入' : 'Voice input for annotation'}">${ICON_MIC_SVG}</button>
           ${renderNoteModeSelectHtml(note, 'ag-note-mode-select', isZh)}
           <span class="ag-annot-pop-hint">${isZh ? '自动保存' : 'Auto-saved'}</span>
         </div>
@@ -2167,6 +3792,8 @@ export function createDesktopAnnotatorController({
           ta.setSelectionRange(ta.value.length, ta.value.length);
         } catch {}
       };
+      // 先同步聚焦保证零帧延迟，再在下一帧兜底防 click 默认行为夺焦
+      focusNow();
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusNow);
       else setTimeout(focusNow, 10);
     }
@@ -2179,8 +3806,22 @@ export function createDesktopAnnotatorController({
     const undoBtn = editorHost.querySelector('[data-action="undo-note"]');
     const deleteBtn = editorHost.querySelector('[data-action="delete-note"]');
     const pickBtn = editorHost.querySelector('[data-action="pick-files"]');
+    const voiceBtn = editorHost.querySelector('[data-action="voice-note"]');
     const fileInput = editorHost.querySelector('.ag-annot-file-input');
     const modeSelect = editorHost.querySelector('[data-action="note-quote-mode"]');
+
+    if (voiceBtn) {
+      voiceBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      voiceBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (voiceSession && voiceSession.noteId === noteId && !voiceSession.stopping) {
+          stopVoiceInput({ restoreFocus: true });
+        } else {
+          startVoiceInput(noteId);
+        }
+      });
+      updateEditorVoiceUI();
+    }
 
     if (modeSelect) {
       modeSelect.addEventListener('change', (e) => {
@@ -2189,6 +3830,7 @@ export function createDesktopAnnotatorController({
         store.setNoteQuoteMode?.(noteId, nextMode);
         modeSelect.classList.toggle('is-quoted', nextMode !== 'none');
         lastInjectedPayload = '';
+        lastInjectedExtraText = '';
         lastInjectedConvId = null;
         lastInjectedSnapshot = null;
         renderDock();
@@ -2252,6 +3894,10 @@ export function createDesktopAnnotatorController({
     if (deleteBtn) {
       deleteBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        clearPostVoiceGuard();
+        if (voiceSession && voiceSession.noteId === noteId) {
+          stopVoiceInput({ immediate: true, keepEditorDetached: true });
+        }
         clearEditUndoTimer(noteId);
         editingId = null;
         editorRenderedId = null;
@@ -2412,7 +4058,7 @@ export function createDesktopAnnotatorController({
         renderEditorPopover(true);
         return;
       }
-      finishCurrentEditing();
+      finishCurrentEditing({ keepPaneReserve: true });
     }
 
     let note = store.findByBlockKey(meta.blockKey, { isSelection: false });
@@ -2427,6 +4073,7 @@ export function createDesktopAnnotatorController({
     }
     if (!note) return;
     cancelBulkUndoWindow();
+    pendingBlockClickDown = null;
     editingId = note.id;
     clearHoveredBlock();
     renderInlineSlots();
@@ -2437,7 +4084,7 @@ export function createDesktopAnnotatorController({
   function openSelectionEditor(target) {
     if (!enabled || !store || !target || !target.quote) return;
     syncConversation();
-    if (editingId) finishCurrentEditing();
+    if (editingId) finishCurrentEditing({ keepPaneReserve: true });
     const note = store.createDraft({
       blockKey: target.blockKey,
       orderTuple: [target.respIdx, target.blockIdx, target.selectionOffset || 0],
@@ -2447,6 +4094,7 @@ export function createDesktopAnnotatorController({
     });
     if (!note) return;
     cancelBulkUndoWindow();
+    pendingBlockClickDown = null;
     editingId = note.id;
     clearHoveredBlock();
     renderInlineSlots();
@@ -2458,8 +4106,9 @@ export function createDesktopAnnotatorController({
     if (!store) return;
     const note = store.getById(noteId);
     if (!note) return;
-    if (editingId && editingId !== noteId) finishCurrentEditing();
+    if (editingId && editingId !== noteId) finishCurrentEditing({ keepPaneReserve: true });
     cancelBulkUndoWindow();
+    pendingBlockClickDown = null;
     editingId = note.id;
     renderInlineSlots();
     renderEditorPopover(true);
@@ -2653,6 +4302,7 @@ export function createDesktopAnnotatorController({
         store.setNoteQuoteMode?.(noteId, nextMode);
         sel.classList.toggle('is-quoted', nextMode !== 'none');
         lastInjectedPayload = '';
+        lastInjectedExtraText = '';
         lastInjectedConvId = null;
         lastInjectedSnapshot = null;
         renderDock();
@@ -2709,6 +4359,263 @@ export function createDesktopAnnotatorController({
     dockWrap.style.top = 'auto';
   }
 
+  function clearComposerSendState() {
+    if (readySendBtnEl) {
+      try {
+        readySendBtnEl.removeAttribute('data-ag-annot-send-ready');
+      } catch {}
+      readySendBtnEl = null;
+    }
+    if (inlineSendBtn) {
+      try {
+        inlineSendBtn.remove();
+      } catch {}
+      inlineSendBtn = null;
+    }
+  }
+
+  function syncComposerSendState() {
+    if (!mounted || !enabled || !store) {
+      clearComposerSendState();
+      return;
+    }
+    const ready = store.getReadyAnnotations();
+    if (ready.length === 0) {
+      clearComposerSendState();
+      return;
+    }
+
+    const sendBtn = findComposerSendButton();
+    if (sendBtn && sendBtn.isConnected) {
+      if (inlineSendBtn) {
+        try {
+          inlineSendBtn.remove();
+        } catch {}
+        inlineSendBtn = null;
+      }
+      if (readySendBtnEl && readySendBtnEl !== sendBtn) {
+        try {
+          readySendBtnEl.removeAttribute('data-ag-annot-send-ready');
+        } catch {}
+      }
+      const isDisabled = Boolean(sendBtn.disabled) || sendBtn.getAttribute?.('aria-disabled') === 'true';
+      if (isDisabled) {
+        sendBtn.setAttribute('data-ag-annot-send-ready', '1');
+        readySendBtnEl = sendBtn;
+      } else {
+        sendBtn.removeAttribute('data-ag-annot-send-ready');
+        readySendBtnEl = null;
+      }
+      return;
+    }
+
+    // Antigravity 2.0 空底框时原生隐藏了发送按钮：在底栏右侧补一颗原生风格直发按钮，一点直接发批注
+    if (readySendBtnEl) {
+      try {
+        readySendBtnEl.removeAttribute('data-ag-annot-send-ready');
+      } catch {}
+      readySendBtnEl = null;
+    }
+    const footer = findMainComposerFooter();
+    if (!footer || !footer.isConnected) {
+      if (inlineSendBtn) {
+        try {
+          inlineSendBtn.remove();
+        } catch {}
+        inlineSendBtn = null;
+      }
+      return;
+    }
+    const rightGroup =
+      footer.lastElementChild && footer.lastElementChild.tagName === 'DIV' ? footer.lastElementChild : footer;
+    if (!rightGroup) return;
+
+    const isZh = lang === 'zh';
+    const label = isZh ? `直接发送 ${ready.length} 条批注` : `Send ${ready.length} annotations`;
+    if (!inlineSendBtn || !inlineSendBtn.isConnected || inlineSendBtn.parentElement !== rightGroup) {
+      if (inlineSendBtn) {
+        try {
+          inlineSendBtn.remove();
+        } catch {}
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ag-annot-inline-send';
+      btn.setAttribute('data-ag-zh-ui', '1');
+      btn.setAttribute(INLINE_SEND_ATTR, '1');
+      btn.setAttribute('translate', 'no');
+      btn.addEventListener('mousedown', (e) => e.preventDefault());
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerSendWithAnnotations();
+      });
+      rightGroup.appendChild(btn);
+      inlineSendBtn = btn;
+    }
+    inlineSendBtn.setAttribute('title', label);
+    inlineSendBtn.setAttribute('aria-label', label);
+    inlineSendBtn.innerHTML = `${ICON_ARROW_UP_SVG}<span class="ag-annot-inline-send-badge">${ready.length}</span>`;
+  }
+
+  function restoreSentAnnotationBubbles() {
+    for (const [rawEl, entry] of Array.from(enhancedBubbleViews.entries())) {
+      try {
+        rawEl.removeAttribute('data-ag-annot-raw-hidden');
+      } catch {}
+      try {
+        entry?.hostEl?.remove();
+      } catch {}
+    }
+    enhancedBubbleViews.clear();
+    if (typeof document !== 'undefined' && document.querySelectorAll) {
+      document.querySelectorAll(`[${BUBBLE_VIEW_ATTR}="1"]`).forEach((el) => {
+        try {
+          el.remove();
+        } catch {}
+      });
+      document.querySelectorAll('[data-ag-annot-raw-hidden="1"]').forEach((el) => {
+        try {
+          el.removeAttribute('data-ag-annot-raw-hidden');
+        } catch {}
+      });
+    }
+  }
+
+  function renderSentBubbleCard(entry, parsed, isDark) {
+    const sr = entry.hostEl?.shadowRoot;
+    const root = sr?.querySelector('.sb-root');
+    if (!root) return;
+    root.classList.toggle('is-dark', isDark);
+
+    const isZh = (parsed.lang || lang) === 'zh';
+    const showNums = parsed.items.length > 1;
+    const quotedItems = parsed.items.filter((it) => Boolean(it.quote));
+    const allFull = quotedItems.length > 0 && quotedItems.every((it) => it.mode === 'full');
+    const itemsHtml = parsed.items
+      .map((it, idx) => {
+        const numHtml = showNums ? `<span class="sb-num">${it.index || idx + 1}</span>` : '';
+        const attsHtml =
+          Array.isArray(it.attachments) && it.attachments.length > 0
+            ? `<div class="sb-atts">📎 ${escapeHtml(it.attachments.join('、'))}</div>`
+            : '';
+        const quoteHtml =
+          entry.expanded && it.quote
+            ? `<div class="sb-quote">${escapeHtml(it.mode === 'anchor' ? `定位「${it.quote}」` : it.quote)}</div>`
+            : '';
+        return `
+          <div class="sb-item">
+            ${numHtml}
+            <div class="sb-body">
+              <div class="sb-comment">${escapeHtml(it.comment)}</div>
+              ${attsHtml}
+              ${quoteHtml}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    const extraHtml = parsed.extra ? `<div class="sb-extra">${escapeHtml(parsed.extra)}</div>` : '';
+    const toggleLabel = quotedItems.length > 0
+      ? entry.expanded
+        ? isZh ? '收起定位依据 ▴' : 'Hide anchors ▴'
+        : allFull
+          ? isZh ? `📎 引用原文 · ${quotedItems.length} 处 ▾` : `📎 Quoted · ${quotedItems.length} ▾`
+          : isZh ? `📍 精简定位 · ${quotedItems.length} 处 ▾` : `📍 Anchored · ${quotedItems.length} ▾`
+      : '';
+    const footHtml = toggleLabel
+      ? `<div class="sb-foot"><button type="button" class="sb-toggle" data-action="toggle-quotes">${escapeHtml(toggleLabel)}</button></div>`
+      : '';
+
+    root.innerHTML = `<div class="sb-list">${itemsHtml}</div>${extraHtml}${footHtml}`;
+    const toggleBtn = root.querySelector('[data-action="toggle-quotes"]');
+    if (toggleBtn) {
+      toggleBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+      toggleBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        entry.expanded = !entry.expanded;
+        renderSentBubbleCard(entry, parsed, typeof detectDarkTheme === 'function' ? Boolean(detectDarkTheme()) : false);
+      });
+    }
+  }
+
+  function enhanceSentAnnotationBubbles() {
+    if (!mounted || !enabled || !store || typeof store.parseFormattedMessage !== 'function') {
+      if (!enabled) restoreSentAnnotationBubbles();
+      return;
+    }
+    if (typeof document === 'undefined' || !document.querySelectorAll) return;
+
+    // 清理已断开的旧气泡视图
+    for (const [rawEl, entry] of Array.from(enhancedBubbleViews.entries())) {
+      if (!rawEl.isConnected) {
+        try {
+          entry?.hostEl?.remove();
+        } catch {}
+        enhancedBubbleViews.delete(rawEl);
+      }
+    }
+
+    const isDark = typeof detectDarkTheme === 'function' ? Boolean(detectDarkTheme()) : false;
+    const containers = Array.from(document.querySelectorAll(USER_MESSAGE_SELECTOR));
+    for (const container of containers) {
+      if (!container || container.closest?.('[data-ag-zh-ui="1"]')) continue;
+      const rawEl = container.querySelector?.('[data-quotable="true"]');
+      if (!rawEl || rawEl.closest?.('[data-ag-zh-ui="1"]')) continue;
+
+      const rawText = String(rawEl.textContent || '');
+      const parsed = store.parseFormattedMessage(rawText);
+      const existing = enhancedBubbleViews.get(rawEl);
+
+      if (!parsed) {
+        if (existing) {
+          rawEl.removeAttribute('data-ag-annot-raw-hidden');
+          try {
+            existing.hostEl?.remove();
+          } catch {}
+          enhancedBubbleViews.delete(rawEl);
+        }
+        continue;
+      }
+
+      const renderKey = `${lang}:${rawText}`;
+      if (existing && existing.hostEl?.isConnected && existing.renderKey === renderKey) {
+        const sb = existing.hostEl.shadowRoot?.querySelector('.sb-root');
+        if (sb) sb.classList.toggle('is-dark', isDark);
+        continue;
+      }
+
+      let hostEl = existing?.hostEl;
+      if (!hostEl || !hostEl.isConnected) {
+        hostEl = document.createElement('div');
+        hostEl.setAttribute('data-ag-zh-ui', '1');
+        hostEl.setAttribute(BUBBLE_VIEW_ATTR, '1');
+        hostEl.setAttribute('translate', 'no');
+        const sr = hostEl.attachShadow({ mode: 'open' });
+        sr.innerHTML = `<style>${buildSentBubbleStyles()}</style><div class="sb-root"></div>`;
+        rawEl.after(hostEl);
+      }
+      rawEl.setAttribute('data-ag-annot-raw-hidden', '1');
+      const entry = {
+        hostEl,
+        renderKey,
+        expanded: existing ? existing.expanded : false,
+      };
+      enhancedBubbleViews.set(rawEl, entry);
+      renderSentBubbleCard(entry, parsed, isDark);
+    }
+  }
+
+  function scheduleBubbleEnhance() {
+    if (bubbleEnhanceTimer) return;
+    bubbleEnhanceTimer = setTimeout(() => {
+      bubbleEnhanceTimer = null;
+      enhanceSentAnnotationBubbles();
+    }, 80);
+  }
+
   function renderDock() {
     if (!overlayShadow || !store) return;
     const dockWrap = overlayShadow.querySelector('.dock-wrap');
@@ -2726,12 +4633,30 @@ export function createDesktopAnnotatorController({
       panelOpen = false;
       quoteMenuOpen = false;
       lastDockRenderKey = '';
+      syncComposerSendState();
       return;
     }
 
     const isZh = lang === 'zh';
     const inputEl = findComposerEditableInput();
-    const hasDraft = ready.length > 0 ? Boolean(readComposerDraftText(inputEl)) : false;
+    let effectiveMainDraft = '';
+    if (voiceSession && voiceSession.mode === 'native' && isVoiceSessionInOriginContext(voiceSession)) {
+      effectiveMainDraft = String(voiceSession.origMainDraft || '').trim();
+    } else {
+      const rawDraft = readComposerDraftText(inputEl);
+      if (postVoiceGuard && isVoiceSessionInOriginContext(postVoiceGuard)) {
+        effectiveMainDraft = String(postVoiceGuard.origMainDraft || '').trim();
+      } else if (
+        isVoiceBaselineValidForContext(lastCleanVoiceBaseline, inputEl) &&
+        lastCleanVoiceBaseline.lastDictatedText &&
+        isVoiceResidueMatch(rawDraft, lastCleanVoiceBaseline.origMainDraft, lastCleanVoiceBaseline.lastDictatedText)
+      ) {
+        effectiveMainDraft = String(lastCleanVoiceBaseline.origMainDraft || '').trim();
+      } else {
+        effectiveMainDraft = rawDraft;
+      }
+    }
+    const hasDraft = ready.length > 0 ? Boolean(effectiveMainDraft) : false;
     const dockRenderKey = JSON.stringify([
       lang,
       panelOpen,
@@ -2749,6 +4674,7 @@ export function createDesktopAnnotatorController({
     dockWrap.classList.add('is-open');
     if (dockRenderKey === lastDockRenderKey) {
       positionDockAboveComposer();
+      syncComposerSendState();
       return;
     }
     lastDockRenderKey = dockRenderKey;
@@ -2769,14 +4695,14 @@ export function createDesktopAnnotatorController({
       const arrow = panelOpen ? '▲' : '▼';
       const quoteModeOptions = [
         {
+          id: 'anchor',
+          label: isZh ? '精简定位' : 'Short anchor',
+          desc: isZh ? '默认推荐：极短首尾定位，省上下文又精准' : 'Default: compact anchor for exact targeting',
+        },
+        {
           id: 'none',
           label: isZh ? '仅发批注' : 'Notes only',
           desc: isZh ? '只发你的批注，自动分段不带原文' : 'Send your notes cleanly without quotes',
-        },
-        {
-          id: 'anchor',
-          label: isZh ? '精简定位' : 'Short anchor',
-          desc: isZh ? '带极短首尾坐标，省上下文又精准' : 'Short start/end anchor for exact targeting',
         },
         {
           id: 'full',
@@ -2866,6 +4792,7 @@ export function createDesktopAnnotatorController({
 
     bindDockEvents(dockBar, panelCard);
     positionDockAboveComposer();
+    syncComposerSendState();
   }
 
   function bindDockEvents(dockBar, panelCard) {
@@ -2891,6 +4818,7 @@ export function createDesktopAnnotatorController({
           window.localStorage?.setItem(QUOTE_MODE_STORAGE_KEY, quoteMode);
         } catch {}
         lastInjectedPayload = '';
+        lastInjectedExtraText = '';
         lastInjectedConvId = null;
         lastInjectedSnapshot = null;
         renderAll();
@@ -2899,14 +4827,18 @@ export function createDesktopAnnotatorController({
     dockBar.querySelector('[data-action="clear-all"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       if (editingId) finishCurrentEditing();
+      const clearedIds = store
+        .getAllAnnotations()
+        .filter((n) => n.status !== 'sent')
+        .map((n) => n.id);
       const res = store.clearAll();
       panelOpen = false;
       quoteMenuOpen = false;
       if (res.canUndoBulk) {
-        stashAttachmentsForBulkUndo();
+        stashAttachmentsForBulkUndo(clearedIds);
         scheduleBulkUndoWindow();
       } else {
-        releaseAllAttachments();
+        for (const id of clearedIds) releaseNoteAttachments(id);
       }
       renderAll();
     });
@@ -2960,6 +4892,7 @@ export function createDesktopAnnotatorController({
         const nextMode = sel.value;
         store.setNoteQuoteMode?.(noteId, nextMode);
         lastInjectedPayload = '';
+        lastInjectedExtraText = '';
         lastInjectedConvId = null;
         lastInjectedSnapshot = null;
         renderAll();
@@ -3006,7 +4939,45 @@ export function createDesktopAnnotatorController({
   function triggerSendWithAnnotations() {
     if (!enabled || !store || sendingLock) return false;
     syncConversation();
-    finishCurrentEditing();
+
+    // 在立即中止录音或清理守卫前，先锁定真正的“用户手写底框草稿”，
+    // 防止 Lexical setEditorState 异步刷完前把批注语音镜像文字错读成「补充说明」重复发出去！
+    let preservedExtraText = null;
+    const preInputEl = findComposerEditableInput();
+    if (voiceSession && voiceSession.mode === 'native' && isVoiceSessionInOriginContext(voiceSession)) {
+      preservedExtraText = String(voiceSession.origMainDraft || '').trim();
+    } else if (postVoiceGuard && isVoiceSessionInOriginContext(postVoiceGuard)) {
+      const curMain = readComposerDraftText(preInputEl);
+      const baseDraft = String(postVoiceGuard.origMainDraft || '').trim();
+      if (curMain && curMain !== baseDraft) {
+        const lateDelta = extractVoiceDelta(postVoiceGuard.origMainDraft, curMain);
+        if (lateDelta) {
+          applyVoiceTextToNote(postVoiceGuard.noteId, lateDelta, {
+            recordUndo: !postVoiceGuard.recordedUndo,
+            sessionRef: postVoiceGuard,
+          });
+          postVoiceGuard.recordedUndo = true;
+        }
+      }
+      preservedExtraText = baseDraft;
+    } else if (
+      isVoiceBaselineValidForContext(lastCleanVoiceBaseline, preInputEl) &&
+      lastCleanVoiceBaseline.lastDictatedText &&
+      preInputEl
+    ) {
+      const curMain = readComposerDraftText(preInputEl);
+      const baseDraft = String(lastCleanVoiceBaseline.origMainDraft || '').trim();
+      if (isVoiceResidueMatch(curMain, baseDraft, lastCleanVoiceBaseline.lastDictatedText)) {
+        preservedExtraText = baseDraft;
+      }
+    }
+
+    clearPostVoiceGuard();
+    lastCleanVoiceBaseline = null;
+    if (voiceSession) {
+      stopVoiceInput({ immediate: true, keepEditorDetached: true, skipRestoreDraft: true });
+    }
+    finishCurrentEditing({ immediateStopVoice: true });
 
     const expectedConvId = extractConversationId();
     if (store.getConversationId() !== expectedConvId) {
@@ -3017,43 +4988,122 @@ export function createDesktopAnnotatorController({
     const ready = store.getReadyAnnotations();
     if (ready.length === 0) return false;
 
+    // 校验待发批注中声明的附件实体是否齐全：若页面刷新/重载导致仅剩持久化文件名但真实 File 已缺失，
+    // 阻止发出“写着附件名却无文件”的消息，并打开对应批注弹窗提示重新添加或移除
+    const missingFileNames = [];
+    let firstMissingNoteId = null;
+    for (const n of ready) {
+      const missing = getMissingAttachmentNamesForNote(n);
+      if (missing.length > 0) {
+        if (!firstMissingNoteId) firstMissingNoteId = n.id;
+        for (const name of missing) {
+          if (!missingFileNames.includes(name)) missingFileNames.push(name);
+        }
+      }
+    }
+    if (missingFileNames.length > 0) {
+      const previewNames =
+        missingFileNames.length <= 2
+          ? missingFileNames.join('、')
+          : `${missingFileNames.slice(0, 2).join('、')} 等 ${missingFileNames.length} 个`;
+      showToast(
+        lang === 'zh'
+          ? `附件「${previewNames}」文件已失效，请重新添加或移除后再发送`
+          : `Attachment "${missingFileNames[0]}" is missing; re-attach or remove before sending`,
+        4200
+      );
+      if (firstMissingNoteId) {
+        openExistingNoteEditor(firstMissingNoteId);
+      }
+      return false;
+    }
+
     const inputEl = findComposerEditableInput();
     if (!inputEl || !inputEl.isConnected) return false;
-    const extraText = readComposerDraftText(inputEl);
+    const rawDomDraft = readComposerDraftText(inputEl);
+    const extraText = preservedExtraText !== null ? preservedExtraText : rawDomDraft;
+    const extraComparable = normalizeComposerComparableText(extraText);
     const currentSnapshot = ready.map((n) => ({ id: n.id, updatedAt: n.updatedAt }));
-    const isRetryingInjected =
+    const isSameInjectedSnapshot = (a, b) =>
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, idx) => item.id === b[idx]?.id && item.updatedAt === b[idx]?.updatedAt);
+    const hasPreviousInjectedDraft =
       Boolean(lastInjectedPayload) &&
       lastInjectedConvId === expectedConvId &&
-      extraText === lastInjectedPayload.trim();
+      extraComparable === normalizeComposerComparableText(lastInjectedPayload);
+    const basePayloadNoExtra = store.buildSendPayload('', lang, { quoteMode });
+    const isAlreadyFormattedPayloadInComposer =
+      !hasPreviousInjectedDraft &&
+      Boolean(basePayloadNoExtra) &&
+      extraComparable.length > 0 &&
+      extraComparable === normalizeComposerComparableText(basePayloadNoExtra);
+    // 只有当前待发批注快照与上次注入完全一致（或底框内已是当前批注的完整格式化正文）时，才直接复用上次正文；
+    // 若发送失败后用户修改/增删了批注，则剥离上次残留的旧注入正文，用原始补充说明重新生成最新正文覆盖写入
+    const isRetryingInjected =
+      (hasPreviousInjectedDraft && isSameInjectedSnapshot(currentSnapshot, lastInjectedSnapshot)) ||
+      isAlreadyFormattedPayloadInComposer;
+    const effectiveExtraText = hasPreviousInjectedDraft
+      ? lastInjectedExtraText
+      : isAlreadyFormattedPayloadInComposer
+        ? ''
+        : extraText;
 
-    const payload = isRetryingInjected
-      ? lastInjectedPayload
-      : store.buildSendPayload(extraText, lang, { quoteMode });
+    const payload =
+      hasPreviousInjectedDraft && isSameInjectedSnapshot(currentSnapshot, lastInjectedSnapshot)
+        ? lastInjectedPayload
+        : store.buildSendPayload(effectiveExtraText, lang, { quoteMode });
     const sentSnapshot =
-      isRetryingInjected && Array.isArray(lastInjectedSnapshot) ? lastInjectedSnapshot : currentSnapshot;
+      hasPreviousInjectedDraft &&
+      isSameInjectedSnapshot(currentSnapshot, lastInjectedSnapshot) &&
+      Array.isArray(lastInjectedSnapshot)
+        ? lastInjectedSnapshot
+        : currentSnapshot;
     if (!payload) return false;
 
     sendingLock = true;
     if (sendingLockTimer) clearTimeout(sendingLockTimer);
     sendingLockTimer = setTimeout(() => {
       sendingLock = false;
-    }, 900);
+    }, 1200);
 
-    // 收集本次待发批注挂着的所有真实图片/文件，一并挂载到原生对话框
-    const filesToAttach = [];
+    // 收集本次待发批注挂着的所有真实图片/文件，一并挂载到原生对话框；
+    // 若上一轮发送失败但附件已挂进当前输入框，修改文字后重试时跳过已挂过的附件，避免重复上传成 2 张同图
+    if (injectedAttachmentsConvId !== expectedConvId || injectedAttachmentsInputEl !== inputEl) {
+      injectedAttachmentIds.clear();
+      injectedAttachmentsConvId = null;
+      injectedAttachmentsInputEl = null;
+    }
+    const pendingAttachEntries = [];
     for (const n of ready) {
       const attList = noteAttachments.get(n.id);
       if (attList && attList.length > 0) {
         for (const item of attList) {
-          if (item.file) filesToAttach.push(item.file);
+          if (!item?.file) continue;
+          const attKey = item.attId || `${n.id}:${item.name}:${item.file.size || 0}`;
+          if (injectedAttachmentIds.has(attKey)) continue;
+          pendingAttachEntries.push({ attKey, file: item.file });
         }
       }
     }
+    const filesToAttach = pendingAttachEntries.map((entry) => entry.file);
 
     if (submitRetryTimer) {
       clearTimeout(submitRetryTimer);
       submitRetryTimer = null;
     }
+    if (submitConfirmTimer) {
+      clearTimeout(submitConfirmTimer);
+      submitConfirmTimer = null;
+    }
+
+    const isRichEditableInput =
+      Boolean(inputEl.isContentEditable) ||
+      Boolean(inputEl.getAttribute?.('contenteditable')) ||
+      Boolean(inputEl.getAttribute?.('data-lexical-editor'));
+    const expectedComparable = normalizeComposerComparableText(payload);
+    let preWriteComparable = '';
 
     const dispatchSubmit = (attempt = 0) => {
       submitRetryTimer = null;
@@ -3071,23 +5121,136 @@ export function createDesktopAnnotatorController({
         return;
       }
 
-      const sendBtn = findComposerSendButton();
-      if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute?.('aria-disabled') !== 'true') {
-        sendBtn.click();
-        for (const item of sentSnapshot) {
-          const cur = store.getById(item.id);
-          if (cur && cur.updatedAt === item.updatedAt) {
-            releaseNoteAttachments(item.id);
-          }
+      // 提交前核对最终输入框正文：归一化富文本段落换行后再比对；若等待期间被改写为其他内容，立刻中止，绝不发出错误正文或误标已发
+      const curComparable = normalizeComposerComparableText(readComposerDraftText(inputEl));
+      if (curComparable !== expectedComparable) {
+        const waitingAsyncPasteFlush =
+          isRichEditableInput &&
+          attempt < 4 &&
+          (curComparable.length === 0 || (preWriteComparable.length > 0 && curComparable === preWriteComparable));
+        if (waitingAsyncPasteFlush) {
+          submitRetryTimer = setTimeout(() => dispatchSubmit(attempt + 1), 35);
+          return;
         }
-        store.markSentAndClear(sentSnapshot);
+        if (curComparable.length > 0) {
+          sendingLock = false;
+          lastInjectedPayload = '';
+          lastInjectedExtraText = '';
+          lastInjectedConvId = null;
+          lastInjectedSnapshot = null;
+          showToast(
+            lang === 'zh' ? '检测到输入框内容已变化，已取消自动发送，批注仍保留' : 'Input changed before sending; annotations kept',
+            3400
+          );
+          return;
+        }
+        sendingLock = false;
         lastInjectedPayload = '';
+        lastInjectedExtraText = '';
         lastInjectedConvId = null;
         lastInjectedSnapshot = null;
-        panelOpen = false;
-        quoteMenuOpen = false;
-        lastDockRenderKey = '';
-        renderAll();
+        showToast(
+          lang === 'zh' ? '输入框内容为空，已取消自动发送，批注仍保留' : 'Input became empty; send cancelled and annotations kept',
+          3400
+        );
+        return;
+      }
+
+      const sendBtn = findComposerSendButton();
+      if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute?.('aria-disabled') !== 'true') {
+        const beforeUserMsgCount = document.querySelectorAll(USER_MESSAGE_SELECTOR).length;
+        const completeArchive = () => {
+          if (submitConfirmTimer) {
+            clearTimeout(submitConfirmTimer);
+            submitConfirmTimer = null;
+          }
+          if (sendingLockTimer) {
+            clearTimeout(sendingLockTimer);
+            sendingLockTimer = null;
+          }
+          if (!mounted || store.getConversationId() !== expectedConvId) {
+            sendingLock = false;
+            return;
+          }
+          for (const item of sentSnapshot) {
+            const cur = store.getById(item.id);
+            if (cur && cur.updatedAt === item.updatedAt) {
+              releaseNoteAttachments(item.id);
+            }
+          }
+          store.markSentAndClear(sentSnapshot);
+          lastInjectedPayload = '';
+          lastInjectedExtraText = '';
+          lastInjectedConvId = null;
+          lastInjectedSnapshot = null;
+          injectedAttachmentIds.clear();
+          injectedAttachmentsConvId = null;
+          injectedAttachmentsInputEl = null;
+          sendingLock = false;
+          panelOpen = false;
+          quoteMenuOpen = false;
+          lastDockRenderKey = '';
+          renderAll();
+        };
+
+        const hasNativeSubmitConfirmed = () => {
+          if (!mounted || extractConversationId() !== expectedConvId || store.getConversationId() !== expectedConvId) {
+            return false;
+          }
+          if (!inputEl.isConnected || findComposerEditableInput() !== inputEl) return true;
+          // 只有输入框被原生提交彻底清空才算提交成功；被用户改写成其他非空内容绝不可误判为已发
+          if (normalizeComposerComparableText(readComposerDraftText(inputEl)) === '') return true;
+          if (!sendBtn.isConnected || sendBtn.disabled || sendBtn.getAttribute?.('aria-disabled') === 'true') return true;
+          if (isStreamingActive()) return true;
+          if (document.querySelectorAll(USER_MESSAGE_SELECTOR).length > beforeUserMsgCount) return true;
+          return false;
+        };
+
+        sendBtn.click();
+        if (hasNativeSubmitConfirmed()) {
+          completeArchive();
+          return;
+        }
+
+        let confirmChecks = 0;
+        const verifyNativeSubmit = () => {
+          submitConfirmTimer = null;
+          if (
+            !mounted ||
+            !enabled ||
+            extractConversationId() !== expectedConvId ||
+            store.getConversationId() !== expectedConvId
+          ) {
+            sendingLock = false;
+            return;
+          }
+          if (hasNativeSubmitConfirmed()) {
+            completeArchive();
+            return;
+          }
+          // 若确认窗口内用户手动改写了主输入框（非空且不再等于待发正文），立即中止确认并保留批注
+          const liveComparable = normalizeComposerComparableText(readComposerDraftText(inputEl));
+          if (liveComparable.length > 0 && liveComparable !== expectedComparable) {
+            sendingLock = false;
+            lastInjectedPayload = '';
+            lastInjectedExtraText = '';
+            lastInjectedConvId = null;
+            lastInjectedSnapshot = null;
+            return;
+          }
+          confirmChecks += 1;
+          if (confirmChecks < 10) {
+            submitConfirmTimer = setTimeout(verifyNativeSubmit, 30);
+            return;
+          }
+          // 超过确认窗口原生按钮仍无任何提交反应：保留批注与附件不归档
+          sendingLock = false;
+          showToast(
+            lang === 'zh' ? '未能确认发送成功，批注已保留，请手动点击发送或重试' : 'Submit not confirmed; annotations kept',
+            3600
+          );
+        };
+        submitConfirmTimer = setTimeout(verifyNativeSubmit, 30);
         return;
       }
       if (attempt < 6) {
@@ -3114,8 +5277,28 @@ export function createDesktopAnnotatorController({
 
     const performWriteAndSubmit = () => {
       if (filesToAttach.length > 0) {
-        attachFilesToComposer(filesToAttach, inputEl);
+        const attached = attachFilesToComposer(filesToAttach, inputEl);
+        if (!attached) {
+          if (sendingLockTimer) {
+            clearTimeout(sendingLockTimer);
+            sendingLockTimer = null;
+          }
+          sendingLock = false;
+          showToast(
+            lang === 'zh'
+              ? '未能将附件挂载到输入框，已取消发送（批注与附件仍保留），请手动拖入附件后重试'
+              : 'Could not attach files to composer; send cancelled and annotations kept',
+            4200
+          );
+          return false;
+        }
+        injectedAttachmentsConvId = expectedConvId;
+        injectedAttachmentsInputEl = inputEl;
+        for (const entry of pendingAttachEntries) {
+          injectedAttachmentIds.add(entry.attKey);
+        }
       }
+      preWriteComparable = normalizeComposerComparableText(readComposerDraftText(inputEl));
       const written = writeTextIntoComposer(inputEl, payload);
       if (!written) {
         try {
@@ -3128,6 +5311,7 @@ export function createDesktopAnnotatorController({
         return false;
       }
       lastInjectedPayload = payload;
+      lastInjectedExtraText = effectiveExtraText;
       lastInjectedConvId = expectedConvId;
       lastInjectedSnapshot = sentSnapshot;
       scheduleSubmitAfterWrite();
@@ -3139,9 +5323,9 @@ export function createDesktopAnnotatorController({
         Boolean(inputEl.isContentEditable) ||
         Boolean(inputEl.getAttribute?.('contenteditable')) ||
         Boolean(inputEl.getAttribute?.('data-lexical-editor'));
-      // 当主输入框已有草稿且为 Lexical 富文本时，先全选并让选区变更同步 1 帧再覆盖粘贴，
-      // 彻底避免 Lexical 把合并内容追加到旧草稿后面造成顺序颠倒和重复
-      if (isRichEditable && extraText.length > 0) {
+      // 当主输入框已有草稿或仍有未刷完的语音镜像残字且为 Lexical 富文本时，先全选并让选区变更同步 1 帧再覆盖粘贴，
+      // 彻底避免 Lexical 把合并内容追加到旧内容后面造成顺序颠倒和重复
+      if (isRichEditable && (extraText.length > 0 || rawDomDraft.length > 0)) {
         selectAllInEditable(inputEl);
         if (typeof requestAnimationFrame === 'function') {
           requestAnimationFrame(() => {
@@ -3173,24 +5357,44 @@ export function createDesktopAnnotatorController({
       clearHoveredBlock();
       return;
     }
-    const target = e.target;
-    if (target?.closest?.('[data-ag-zh-ui="1"]')) return;
-    const blockEl = findAnnotatableBlockFromTarget(target);
-    if (blockEl === hoveredBlockEl) {
-      if (blockEl) positionHoverButtonForBlock(blockEl);
+    // 按住触控板/鼠标拖动划选文字，或当前已有选中文本时，隐藏段落悬停蓝框与按钮，绝不干扰复制
+    if ((e.buttons || 0) !== 0) {
+      clearHoveredBlock();
       return;
     }
-    if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
-    if (hoveredBlockEl) {
-      try {
-        hoveredBlockEl.removeAttribute('data-ag-annot-hover');
-      } catch {}
+    const activeSel = window.getSelection?.();
+    if (activeSel && !activeSel.isCollapsed && String(activeSel.toString?.() || '').trim().length > 0) {
+      clearHoveredBlock();
+      return;
     }
-    hoveredBlockEl = blockEl;
-    if (hoveredBlockEl) {
-      hoveredBlockEl.setAttribute('data-ag-annot-hover', '1');
-      positionHoverButtonForBlock(hoveredBlockEl);
+    const target = e.target;
+    if (target?.closest?.('[data-ag-zh-ui="1"]')) return;
+
+    const blockEl = findAnnotatableBlockFromTarget(target);
+    if (blockEl === hoveredBlockEl) {
+      if (blockEl) {
+        if (hoverLeaveTimer) {
+          clearTimeout(hoverLeaveTimer);
+          hoverLeaveTimer = null;
+        }
+        positionHoverButtonForBlock(blockEl);
+      }
+      return;
+    }
+
+    // 光标正处于从段落右滑到「＋ 批注」按钮的安全走廊内时，保持当前段落不切换也不消失
+    if (isPointInHoverCorridor(e.clientX, e.clientY)) {
+      if (hoverLeaveTimer) {
+        clearTimeout(hoverLeaveTimer);
+        hoverLeaveTimer = null;
+      }
+      return;
+    }
+
+    if (blockEl) {
+      setActiveHoverBlock(blockEl);
     } else {
+      // 移入空白区时不提前清空 hoveredBlockEl，留给 scheduleClearHover 优雅收起，防止点击瞬间落空
       scheduleClearHover();
     }
   }
@@ -3238,7 +5442,13 @@ export function createDesktopAnnotatorController({
         const paneRect = getChatPaneRect();
         selBtn.textContent = lang === 'zh' ? '＋ 批注所选文字' : '+ Note selection';
         const btnW = 116;
-        const maxLeft = Math.max(paneRect.left + 8, paneRect.right - btnW - 8);
+        let maxLeft = Math.max(paneRect.left + 8, paneRect.right - btnW - 8);
+        if (editingId && editorHost?.classList?.contains('is-open')) {
+          const edRect = editorHost.getBoundingClientRect?.();
+          if (edRect && edRect.left > paneRect.left + btnW + 16) {
+            maxLeft = Math.min(maxLeft, edRect.left - btnW - 8);
+          }
+        }
         const left = Math.max(paneRect.left + 8, Math.min(maxLeft, rect.left + rect.width / 2 - btnW / 2));
         let top = rect.top - 34;
         if (top < 8) top = Math.min(window.innerHeight - 36, rect.bottom + 8);
@@ -3249,8 +5459,23 @@ export function createDesktopAnnotatorController({
     }, 10);
   }
 
+  function hasActiveTextSelection() {
+    const sel = window.getSelection?.();
+    if (!sel) return false;
+    const text = String(sel.toString?.() || '').trim();
+    if (!text) return false;
+    // 忽略批注浮窗内部的文本选中，避免影响在正文中点击切换段落
+    const anchorEl = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+    if (anchorEl && editorHost && (anchorEl === editorHost || editorHost.contains?.(anchorEl))) {
+      return false;
+    }
+    return true;
+  }
+
   function onDocClick(e) {
     if (!enabled || !store) return;
+    const clickDown = pendingBlockClickDown;
+    pendingBlockClickDown = null;
     const target = e.target;
     if (target?.closest?.('[data-ag-zh-ui="1"]')) return;
     syncConversation();
@@ -3265,15 +5490,28 @@ export function createDesktopAnnotatorController({
       }
     }
 
-    const selText = String(window.getSelection?.()?.toString() || '').trim();
-    if (selText.length >= 2) return;
-
+    // 在 AI 回复任意段落或空白处做干净单击（非拖动划选、非取消旧选区、非交互控件）：
+    // - 不受 1.1s 流式冷却、250ms 切窗冷却、5px 触控板微颤或连点次数的误拦截，一点即秒弹；
+    // - 已打开批注窗时，点击另一段立即自动保存当前批注并无缝切换；点击同一段或外部空白保持不误关。
+    if (!clickDown) return;
+    if (clickDown.hadSelection) return;
+    const dx = (Number(e.clientX) || 0) - clickDown.x;
+    const dy = (Number(e.clientY) || 0) - clickDown.y;
+    if (Math.hypot(dx, dy) >= 18) return;
+    if (e.shiftKey) return;
+    if (hasActiveTextSelection()) return;
     if (target?.closest?.(INTERACTIVE_CLICK_SELECTOR)) return;
 
-    if (isStreamingActive()) return;
-    const blockEl = findAnnotatableBlockFromTarget(target);
+    const blockEl = findAnnotatableBlockFromTarget(target, e.clientX, e.clientY);
     if (!blockEl) return;
 
+    if (editingId) {
+      const curNote = store.getById(editingId);
+      const targetMeta = elToBlockMeta.get(blockEl);
+      if (curNote && targetMeta && curNote.blockKey === targetMeta.blockKey) {
+        return;
+      }
+    }
     openBlockEditor(blockEl);
   }
 
@@ -3287,12 +5525,61 @@ export function createDesktopAnnotatorController({
         renderDock();
       }
     }
-    // 只有点击编辑浮窗外部时才自动保存并收起；点击浮窗内部任意位置绝不关掉
-    if (editingId && editorHost && !path.includes(editorHost) && !editorHost.contains?.(e.target)) {
-      // 若点击的是另一个可批注段落或槽位，由对应的 click 处理接棒切换，避免先关后闪
-      if (e.target?.closest?.(`[${SLOT_ATTR}="1"]`)) return;
-      finishCurrentEditing();
-      renderAll();
+    // 批注窗打开后绝不因外部点击或按下触控板而自动收起，确保滑动框选复制全程纹丝不动；
+    // 仅记录主按键按下坐标，供 click 阶段区分“拖动复制”与“干净单击切换另一段”。
+    pendingBlockClickDown = null;
+    const isPrimaryBtn = e.button === undefined || e.button === 0;
+    const outsideOwnUi =
+      (!editorHost || (!path.includes(editorHost) && !editorHost.contains?.(e.target))) &&
+      (!overlayHost || (!path.includes(overlayHost) && !overlayHost.contains?.(e.target))) &&
+      !e.target?.closest?.(`[${SLOT_ATTR}="1"]`);
+
+    if (isPrimaryBtn && outsideOwnUi) {
+      // 用户主动点击到底部主输入框里准备自己打字时，立刻解除语音后守卫并清空基准，绝不干扰用户手打草稿
+      if (!voiceSession && (lastCleanVoiceBaseline || postVoiceGuard)) {
+        const mainInput = findComposerEditableInput();
+        if (mainInput && (e.target === mainInput || mainInput.contains?.(e.target) || path.includes(mainInput))) {
+          clearPostVoiceGuard();
+          lastCleanVoiceBaseline = null;
+        }
+      }
+      // 主按键点在处于禁用态的原生发送按钮上（例如底部主框为空但已有待发批注）时，直接合并/发送批注；
+      // 右键/中键绝不触发。
+      if (!sendingLock && store.getReadyAnnotations().length > 0) {
+        const sendBtn = findComposerSendButton();
+        const isDisabledSend =
+          sendBtn && (Boolean(sendBtn.disabled) || sendBtn.getAttribute?.('aria-disabled') === 'true');
+        if (isDisabledSend) {
+          let hitDisabledSend =
+            path.includes(sendBtn) || e.target === sendBtn || Boolean(sendBtn.contains?.(e.target));
+          if (!hitDisabledSend && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+            const sr = sendBtn.getBoundingClientRect?.();
+            if (
+              sr &&
+              sr.width > 0 &&
+              sr.height > 0 &&
+              e.clientX >= sr.left &&
+              e.clientX <= sr.right &&
+              e.clientY >= sr.top &&
+              e.clientY <= sr.bottom
+            ) {
+              hitDisabledSend = true;
+            }
+          }
+          if (hitDisabledSend) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerSendWithAnnotations();
+            return;
+          }
+        }
+      }
+
+      pendingBlockClickDown = {
+        x: Number(e.clientX) || 0,
+        y: Number(e.clientY) || 0,
+        hadSelection: hasActiveTextSelection(),
+      };
     }
   }
 
@@ -3300,8 +5587,27 @@ export function createDesktopAnnotatorController({
     if (!enabled || !store || sendingLock) return;
     // 如果焦点在我们的批注编辑器里，绝不干预
     if (editorHost && (e.target === editorHost || editorHost.contains?.(e.target))) return;
-    if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    if (e.key === 'Escape') {
+      if (editingId) {
+        e.preventDefault();
+        e.stopPropagation();
+        finishCurrentEditing();
+        renderAll();
+        return;
+      }
+      if (hoveredBlockEl) {
+        clearHoveredBlock();
+        return;
+      }
+    }
     const inputEl = findComposerEditableInput();
+    if (inputEl && (e.target === inputEl || inputEl.contains?.(e.target))) {
+      if (!voiceSession && (lastCleanVoiceBaseline || postVoiceGuard)) {
+        clearPostVoiceGuard();
+        lastCleanVoiceBaseline = null;
+      }
+    }
+    if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
     if (!inputEl) return;
     const target = e.target;
     if (target !== inputEl && !inputEl.contains?.(target)) return;
@@ -3311,6 +5617,22 @@ export function createDesktopAnnotatorController({
     e.preventDefault();
     e.stopPropagation();
     triggerSendWithAnnotations();
+  }
+
+  function onDocMainUserInput(e) {
+    if (!enabled || sendingLock || internalComposerMutating || voiceSession) return;
+    if (!postVoiceGuard && !lastCleanVoiceBaseline) return;
+    const inputEl = findComposerEditableInput();
+    if (!inputEl) return;
+    const target = e?.target;
+    if (target === inputEl || inputEl.contains?.(target)) {
+      clearPostVoiceGuard();
+      lastCleanVoiceBaseline = null;
+    }
+  }
+
+  function onWindowFocus() {
+    lastWindowFocusAt = Date.now();
   }
 
   function onViewportChange() {
@@ -3334,11 +5656,25 @@ export function createDesktopAnnotatorController({
     if (!store) return;
     const convId = extractConversationId();
     if (convId !== lastConvId) {
+      clearPostVoiceGuard();
+      lastCleanVoiceBaseline = null;
+      if (submitRetryTimer) {
+        clearTimeout(submitRetryTimer);
+        submitRetryTimer = null;
+      }
+      if (submitConfirmTimer) {
+        clearTimeout(submitConfirmTimer);
+        submitConfirmTimer = null;
+      }
+      sendingLock = false;
+      if (voiceSession) {
+        stopVoiceInput({ immediate: true, keepEditorDetached: true, skipRestoreDraft: true });
+      }
       if (editingId) {
-        finishCurrentEditing();
+        finishCurrentEditing({ immediateStopVoice: true });
       }
       cancelBulkUndoWindow();
-      releaseAllAttachments();
+      pruneOldConversationAttachments(convId);
       lastConvId = convId;
       panelOpen = false;
       quoteMenuOpen = false;
@@ -3356,6 +5692,7 @@ export function createDesktopAnnotatorController({
     renderInlineSlots();
     renderEditorPopover(false);
     renderDock();
+    enhanceSentAnnotationBubbles();
   }
 
   function isOwnUiNode(node) {
@@ -3366,6 +5703,7 @@ export function createDesktopAnnotatorController({
   function onDomMutations(mutations) {
     if (!mounted || !enabled || !store || !Array.isArray(mutations)) return;
     let aiTouched = false;
+    let userMsgTouched = false;
     for (const m of mutations) {
       const target = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
       if (!target || target.closest?.('[data-ag-zh-ui="1"]')) continue;
@@ -3375,16 +5713,22 @@ export function createDesktopAnnotatorController({
           continue;
         }
       }
-      if (target.closest?.(AI_RESPONSE_SELECTOR) || target.querySelector?.(AI_RESPONSE_SELECTOR)) {
+      if (!aiTouched && (target.closest?.(AI_RESPONSE_SELECTOR) || target.querySelector?.(AI_RESPONSE_SELECTOR))) {
         aiTouched = true;
-        break;
       }
+      if (!userMsgTouched && (target.closest?.(USER_MESSAGE_SELECTOR) || target.querySelector?.(USER_MESSAGE_SELECTOR))) {
+        userMsgTouched = true;
+      }
+      if (aiTouched && userMsgTouched) break;
     }
     if (aiTouched) {
       lastAiMutationAt = Date.now();
       if (store.getAllAnnotations().length > 0) {
         scheduleRender();
       }
+    }
+    if (userMsgTouched) {
+      scheduleBubbleEnhance();
     }
   }
 
@@ -3415,9 +5759,12 @@ export function createDesktopAnnotatorController({
     document.addEventListener('click', onDocClick, true);
     document.addEventListener('pointerdown', onDocPointerDown, true);
     document.addEventListener('keydown', onDocKeyDown, true);
+    document.addEventListener('beforeinput', onDocMainUserInput, true);
+    document.addEventListener('paste', onDocMainUserInput, true);
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('scroll', onViewportChange, true);
     window.addEventListener('storage', onStorageUpdate);
+    window.addEventListener('focus', onWindowFocus);
 
     if (typeof setInterval === 'function') {
       maintenanceTimer = setInterval(() => {
@@ -3434,6 +5781,10 @@ export function createDesktopAnnotatorController({
           renderDock();
         } else {
           positionDockAboveComposer();
+          syncComposerSendState();
+        }
+        if (enabled) {
+          enhanceSentAnnotationBubbles();
         }
       }, 1200);
     }
@@ -3442,10 +5793,16 @@ export function createDesktopAnnotatorController({
   function setEnabled(next) {
     enabled = Boolean(next);
     if (!enabled) {
-      finishCurrentEditing();
+      clearPostVoiceGuard();
+      lastCleanVoiceBaseline = null;
+      stopVoiceInput({ immediate: true, keepEditorDetached: true });
+      clearMainComposerVoiceMask();
+      finishCurrentEditing({ immediateStopVoice: true });
       panelOpen = false;
       clearHoveredBlock();
       hideSelButton();
+      clearComposerSendState();
+      restoreSentAnnotationBubbles();
     }
     renderAll();
   }
@@ -3460,21 +5817,39 @@ export function createDesktopAnnotatorController({
 
   function cleanup() {
     mounted = false;
-    finishCurrentEditing();
+    pendingBlockClickDown = null;
+    clearPostVoiceGuard();
+    lastCleanVoiceBaseline = null;
+    stopVoiceInput({ immediate: true, keepEditorDetached: true });
+    clearMainComposerVoiceMask();
+    finishCurrentEditing({ immediateStopVoice: true });
     clearPaneReserve();
     clearHoveredBlock();
     hideSelButton();
+    clearComposerSendState();
+    restoreSentAnnotationBubbles();
     if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
     if (sendingLockTimer) clearTimeout(sendingLockTimer);
     if (bulkUndoHideTimer) clearTimeout(bulkUndoHideTimer);
     if (toastTimer) clearTimeout(toastTimer);
     if (flashTimer) clearTimeout(flashTimer);
     if (submitRetryTimer) clearTimeout(submitRetryTimer);
+    if (submitConfirmTimer) clearTimeout(submitConfirmTimer);
+    submitRetryTimer = null;
+    submitConfirmTimer = null;
+    if (bubbleEnhanceTimer) {
+      clearTimeout(bubbleEnhanceTimer);
+      bubbleEnhanceTimer = null;
+    }
     if (maintenanceTimer) clearInterval(maintenanceTimer);
     lastDockRenderKey = '';
     lastInjectedPayload = '';
+    lastInjectedExtraText = '';
     lastInjectedConvId = null;
     lastInjectedSnapshot = null;
+    injectedAttachmentIds.clear();
+    injectedAttachmentsConvId = null;
+    injectedAttachmentsInputEl = null;
     if (renderRaf) {
       try {
         if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(renderRaf);
@@ -3489,9 +5864,12 @@ export function createDesktopAnnotatorController({
     document.removeEventListener('click', onDocClick, true);
     document.removeEventListener('pointerdown', onDocPointerDown, true);
     document.removeEventListener('keydown', onDocKeyDown, true);
+    document.removeEventListener('beforeinput', onDocMainUserInput, true);
+    document.removeEventListener('paste', onDocMainUserInput, true);
     window.removeEventListener('resize', onViewportChange);
     window.removeEventListener('scroll', onViewportChange, true);
     window.removeEventListener('storage', onStorageUpdate);
+    window.removeEventListener('focus', onWindowFocus);
 
     for (const host of blockSlots.values()) {
       try {
@@ -3531,6 +5909,7 @@ export function createDesktopAnnotatorController({
     setEnabled,
     setLang,
     syncTheme: syncThemeClass,
+    syncConversation,
     onDomMutations,
     cleanup,
     getStore: () => store,
@@ -3545,6 +5924,7 @@ export function createDesktopAnnotatorController({
         window.localStorage?.setItem(QUOTE_MODE_STORAGE_KEY, quoteMode);
       } catch {}
       lastInjectedPayload = '';
+      lastInjectedExtraText = '';
       lastInjectedConvId = null;
       lastInjectedSnapshot = null;
       renderAll();

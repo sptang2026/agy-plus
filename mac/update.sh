@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 更新 AntiGravity 2.0 中文汉化：git pull + 产物校验 + 重新安装
+# 更新 AGY Plus（AntiGravity 2.0 增强插件）：git pull + 产物校验 + 重新安装
 # 用法：./mac/update.sh   （或双击「一键更新.command」）
 if [ -z "${ZSH_VERSION:-}" ]; then exec /bin/zsh "$0" "$@"; fi
 set -euo pipefail
@@ -10,12 +10,12 @@ cd "$REPO_ROOT" || exit 1
 
 say() { printf '%s\n' "$*"; }
 
-say "== 更新 AntiGravity 2.0 中文汉化 =="
+say "== 更新 AGY Plus（AntiGravity 2.0 增强插件） =="
 
 if [[ ! -d "$REPO_ROOT/.git" ]]; then
   say "❌ 当前目录不是 git 仓库（可能是下载的 zip 包），无法自动更新。"
   say "   请重新下载最新版后重新安装："
-  say "   https://github.com/sptang2026/AntiGravity2.0-zh"
+  say "   https://github.com/sptang2026/agy-plus"
   exit 1
 fi
 

@@ -141,7 +141,7 @@ say ""
 say "使用提示："
 say "   · 继续用原来的图标打开 Antigravity / Antigravity IDE 即可；"
 say "   · 冷启动时 App 会在 3~10 秒内自动闪退并重开一次，属正常现象（macOS 不可能三角下，为同时保住原厂签名与原图标，由守护进程自动重开注入中文）；"
-say "   · 窗口右下角提供可拖拽的「中 / EN」悬浮球：单击秒切中英文，右键或双击可勾选「选项名保留英文」与「显示额度与上下文胶囊」；"
+say "   · 窗口右下角提供可拖拽的「中 / EN」悬浮球：单击秒切中英文，右键或双击可勾选「选项名保留英文」「显示额度与上下文胶囊」与「启用长文批注」；"
 say "   · 如需自定义译文或强制保留英文词，复制 custom-translations.example.txt 为 custom-translations.txt 并执行 chmod 600。"
 say ""
 say "──────────── 常用命令（在本目录下执行）────────────"
@@ -151,6 +151,6 @@ say "  还原/卸载：  ./mac/uninstall.sh     （或双击「一键卸载.comm
 say "  检查服务：  launchctl list | grep zhpatch      （有输出=后台服务在运行）"
 say "────────────────────────────────────────────────"
 say ""
-say "开源仓库：https://github.com/sptang2026/AntiGravity2.0-zh"
+say "开源仓库：https://github.com/sptang2026/agy-plus"
 
-/usr/bin/osascript -e 'display notification "已生效：桌面版与 IDE 均支持事件驱动汉化，右下角可一键切换中英文。" with title "AntiGravity 中文汉化 · 安装完成"' >/dev/null 2>&1 || true
+/usr/bin/osascript -e 'display notification "已生效：中英文一键切换、额度上下文胶囊与 AI 长文批注均已就绪。" with title "AGY Plus · 安装完成"' >/dev/null 2>&1 || true

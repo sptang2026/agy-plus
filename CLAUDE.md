@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-本项目的 Agent 安装与开发维护指南见 [AGENTS.md](./AGENTS.md)，请按其中的步骤执行。
+本项目 **AGY Plus（`sptang2026/agy-plus`）** 是 macOS 上 Google Antigravity 2.0 (AGY) 的零改包增强插件（中英文实时汉化 + 模型额度与上下文监测 + AI 长文零遮挡逐段/语音批注）。Agent 安装与开发维护指南见 [AGENTS.md](./AGENTS.md)，请按其中的步骤执行。
 
 要点速览：
 

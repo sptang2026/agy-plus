@@ -85,13 +85,13 @@ export function formatAnnotationsPayload(
   annotations,
   extraUserText = '',
   lang = 'zh',
-  { quoteMode = 'none' } = {}
+  { quoteMode = 'anchor' } = {}
 ) {
   const extra = String(extraUserText).trim();
   const ready = annotations.filter(isReadyAnnotation).sort(compareAnnotationOrder);
   if (!ready.length) return extra;
 
-  const defaultMode = normalizeNoteQuoteMode(quoteMode) ?? 'none';
+  const defaultMode = normalizeNoteQuoteMode(quoteMode) ?? 'anchor';
   const labels = lang === 'en'
     ? {
         intro: 'Here are my inline annotations on your response above:',
@@ -166,6 +166,106 @@ export function formatAnnotationsPayload(
   return [labels.intro, ...sections].join('\n\n');
 }
 
+export function parseFormattedAnnotationMessage(rawText) {
+  const normalized = String(rawText ?? '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return null;
+
+  const zhIntro = '针对你上面的回复，我的逐条批注如下：';
+  const enIntro = 'Here are my inline annotations on your response above:';
+  let lang = null;
+  let rest = '';
+  if (normalized.startsWith(`${zhIntro}\n\n`)) {
+    lang = 'zh';
+    rest = normalized.slice(zhIntro.length + 2).trim();
+  } else if (normalized.startsWith(`${enIntro}\n\n`)) {
+    lang = 'en';
+    rest = normalized.slice(enIntro.length + 2).trim();
+  } else {
+    return null;
+  }
+  if (!rest) return null;
+
+  const extraHeader = lang === 'zh' ? '补充说明：\n' : 'Additional note:\n';
+  const attPrefix = lang === 'zh' ? '附件：' : 'Attachments: ';
+  const chunks = rest.split(/\n\n(?=\d+\.\s|补充说明：\n|Additional note:\n)/);
+  const items = [];
+  let extra = '';
+
+  for (const rawChunk of chunks) {
+    const chunk = rawChunk.trim();
+    if (!chunk) continue;
+    if (chunk.startsWith(extraHeader)) {
+      extra = chunk.slice(extraHeader.length).trim();
+      continue;
+    }
+
+    const numMatch = chunk.match(/^(\d+)\.\s+([\s\S]+)$/);
+    if (!numMatch) return null;
+    const index = Number(numMatch[1]);
+    let body = numMatch[2];
+    let attachments = [];
+
+    const bodyLines = body.split('\n');
+    const lastLine = bodyLines[bodyLines.length - 1] || '';
+    if (lastLine.startsWith(attPrefix)) {
+      attachments = lastLine
+        .slice(attPrefix.length)
+        .split('、')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      bodyLines.pop();
+      body = bodyLines.join('\n');
+    }
+
+    const anchorMatch =
+      lang === 'zh'
+        ? body.match(/^定位「([^\n]+)」\n批注：([\s\S]*)$/)
+        : body.match(/^Target: "([^\n]+)"\nNote: ([\s\S]*)$/);
+    if (anchorMatch) {
+      items.push({
+        index,
+        mode: 'anchor',
+        quote: anchorMatch[1].trim(),
+        comment: anchorMatch[2].trim(),
+        attachments,
+      });
+      continue;
+    }
+
+    const fullMatch =
+      lang === 'zh'
+        ? body.match(/^原文：\n((?:>[^\n]*(?:\n|$))+?)批注：([\s\S]*)$/)
+        : body.match(/^Quote:\n((?:>[^\n]*(?:\n|$))+?)Note: ([\s\S]*)$/);
+    if (fullMatch) {
+      const quote = fullMatch[1]
+        .replace(/\n$/, '')
+        .split('\n')
+        .map((line) => line.replace(/^>\s?/, ''))
+        .join('\n')
+        .trim();
+      items.push({
+        index,
+        mode: 'full',
+        quote,
+        comment: fullMatch[2].trim(),
+        attachments,
+      });
+      continue;
+    }
+
+    items.push({
+      index,
+      mode: 'none',
+      quote: '',
+      comment: body.trim(),
+      attachments,
+    });
+  }
+
+  if (items.length === 0) return null;
+  return { lang, items, extra };
+}
+
 function copyAnnotation({ undoStack, ...note }) {
   return {
     ...note,
@@ -203,6 +303,7 @@ export function createAnnotationStore({
   let notes;
   let dirty = false;
   let deletedIds = new Set();
+  let syncedVersions = new Map();
   let bulkUndo = null;
   const instanceTag = Math.random().toString(36).slice(2, 6);
   let idSequence = 0;
@@ -238,7 +339,10 @@ export function createAnnotationStore({
   }
 
   function currentNotes() {
-    notes ??= loadNotes();
+    if (!notes) {
+      notes = loadNotes();
+      syncedVersions = new Map([...notes.values()].map((n) => [n.id, n.updatedAt]));
+    }
     return notes;
   }
 
@@ -254,23 +358,50 @@ export function createAnnotationStore({
     return [...currentNotes().values()].filter(isPersistableAnnotation);
   }
 
+  function reconcileExternalNotes(external) {
+    if (!notes) {
+      notes = external;
+      syncedVersions = new Map([...external.values()].map((n) => [n.id, n.updatedAt]));
+      return;
+    }
+    // 同步外部窗口已删除/清空的条目：仅移除此前已同步过且本窗口未修改过的条目，绝不误删本窗口新建或刚改过的草稿
+    for (const [localId, localNote] of Array.from(notes.entries())) {
+      if (!external.has(localId) && syncedVersions.has(localId) && syncedVersions.get(localId) === localNote.updatedAt) {
+        notes.delete(localId);
+        syncedVersions.delete(localId);
+      }
+    }
+    for (const [extId, extNote] of external.entries()) {
+      if (deletedIds.has(extId)) continue;
+      const local = notes.get(extId);
+      if (!local || extNote.updatedAt > local.updatedAt) {
+        notes.set(extId, extNote);
+        syncedVersions.set(extId, extNote.updatedAt);
+      }
+    }
+  }
+
   function persist({ mergeExternal = true } = {}) {
     dirty = false;
     const key = storagePrefix + conversationId;
     if (mergeExternal && notes) {
-      const external = loadNotes();
-      for (const [extId, extNote] of external.entries()) {
-        if (deletedIds.has(extId)) continue;
-        const local = notes.get(extId);
-        if (!local || extNote.updatedAt > local.updatedAt) {
-          notes.set(extId, extNote);
-        }
-      }
+      reconcileExternalNotes(loadNotes());
     }
     const list = persistableNotes();
     try {
-      if (list.length) writeStorage(key, JSON.stringify(list.map(copyAnnotation)));
-      else removeStorage(key);
+      if (list.length) {
+        const serialized = JSON.stringify(list.map(copyAnnotation));
+        writeStorage(key, serialized);
+        // 仅在底层存储真实持久化成功（能读回）时记录已同步版本，避免无存储环境（如沙盒/禁用 localStorage）误把内存条目当外部删除
+        if (readStorage(key) === serialized) {
+          syncedVersions = new Map(list.map((n) => [n.id, n.updatedAt]));
+        }
+      } else {
+        removeStorage(key);
+        if (readStorage(key) === null) {
+          syncedVersions = new Map();
+        }
+      }
     } catch {
       // Storage can be disabled or full. Keep the current edits in memory.
     }
@@ -319,6 +450,7 @@ export function createAnnotationStore({
         if (notes && dirty) persist();
         bulkUndo = null;
         deletedIds = new Set();
+        syncedVersions = new Map();
         conversationId = nextId;
         notes = undefined;
         dirty = false;
@@ -327,18 +459,7 @@ export function createAnnotationStore({
     },
 
     reloadFromStorage() {
-      const external = loadNotes();
-      if (!notes) {
-        notes = external;
-      } else {
-        for (const [extId, extNote] of external.entries()) {
-          if (deletedIds.has(extId)) continue;
-          const local = notes.get(extId);
-          if (!local || extNote.updatedAt > local.updatedAt) {
-            notes.set(extId, extNote);
-          }
-        }
-      }
+      reconcileExternalNotes(loadNotes());
       return getAllAnnotations();
     },
 
@@ -518,7 +639,8 @@ export function createAnnotationStore({
         active.delete(n.id);
         deletedIds.add(n.id);
       }
-      persist({ mergeExternal: false });
+      // 只提交本次明确删除的草稿 ID，仍合并外部存储，避免覆盖另一窗口尚未同步的新草稿
+      persist();
       return { clearedCount, canUndoBulk: bulkUndo !== null };
     },
 
@@ -530,8 +652,11 @@ export function createAnnotationStore({
       if (!bulkUndo) return { restoredCount: 0 };
 
       const restoredCount = bulkUndo.length;
-      for (const note of bulkUndo) deletedIds.delete(note.id);
-      notes = new Map(bulkUndo.map((note) => [note.id, note]));
+      const active = currentNotes();
+      for (const note of bulkUndo) {
+        deletedIds.delete(note.id);
+        active.set(note.id, note);
+      }
       bulkUndo = null;
       persist();
       return { restoredCount };
@@ -544,6 +669,8 @@ export function createAnnotationStore({
     buildSendPayload(extraUserText = '', lang = 'zh', options = {}) {
       return formatAnnotationsPayload(getReadyAnnotations(), extraUserText, lang, options);
     },
+
+    parseFormattedMessage: parseFormattedAnnotationMessage,
 
     markSentAndClear(sentSnapshot = null) {
       const active = currentNotes();
@@ -571,10 +698,11 @@ export function createAnnotationStore({
           note.undoStack = [];
         } else {
           active.delete(id);
+          deletedIds.add(id);
         }
       }
       bulkUndo = null;
-      persist({ mergeExternal: false });
+      persist();
     },
   };
 }
